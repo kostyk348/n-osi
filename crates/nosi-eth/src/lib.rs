@@ -198,6 +198,23 @@ mod packet {
                     libc::close(fd);
                     return Err(e);
                 }
+                // promiscuous: без него сокет получает только кадры, адресованные
+                // MAC устройства, а у нас dst — виртуальный MAC узла
+                let mut mreq: libc::packet_mreq = std::mem::zeroed();
+                mreq.mr_ifindex = ifindex;
+                mreq.mr_type = libc::PACKET_MR_PROMISC as u16;
+                if libc::setsockopt(
+                    fd,
+                    libc::SOL_PACKET,
+                    libc::PACKET_ADD_MEMBERSHIP,
+                    &mreq as *const _ as *const libc::c_void,
+                    std::mem::size_of::<libc::packet_mreq>() as u32,
+                ) < 0
+                {
+                    let e = io::Error::last_os_error();
+                    libc::close(fd);
+                    return Err(e);
+                }
                 Ok(Self { fd, mac: src, ifindex, buf: vec![0u8; 1518] })
             }
         }
