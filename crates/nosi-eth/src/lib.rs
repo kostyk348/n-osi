@@ -242,20 +242,15 @@ mod packet {
     impl EthPort for PacketEthCarrier {
         fn send_to(&mut self, payload: &[u8], dst: EthAddr) -> io::Result<()> {
             unsafe {
-                // payload-only + адресат в sockaddr_ll: ядро собирает заголовок
-                let mut sa: libc::sockaddr_ll = std::mem::zeroed();
-                sa.sll_family = libc::AF_PACKET as u16;
-                sa.sll_protocol = (ETHERTYPE_NOSI).to_be();
-                sa.sll_ifindex = self.ifindex; // без индекса ядро не знает исходящий девайс
-                sa.sll_halen = 6;
-                sa.sll_addr[..6].copy_from_slice(&dst);
-                let n = libc::sendto(
+                // ПОЛНЫЙ eth-кадр со своим src-MAC: SOCK_RAW не перезаписывает
+                // заголовок, а приёмник на том же интерфейсе получает outgoing-
+                // копию (egress-tap ядро раздаёт всем AF_PACKET-сокетам девайса)
+                let frame = encode_eth(dst, self.mac, ETHERTYPE_NOSI, payload);
+                let n = libc::send(
                     self.fd,
-                    payload.as_ptr() as *const libc::c_void,
-                    payload.len(),
+                    frame.as_ptr() as *const libc::c_void,
+                    frame.len(),
                     0,
-                    &sa as *const _ as *const libc::sockaddr,
-                    std::mem::size_of::<libc::sockaddr_ll>() as u32,
                 );
                 if n < 0 {
                     return Err(io::Error::last_os_error());
@@ -277,17 +272,16 @@ mod packet {
                     &mut slen,
                 );
                 if n <= 0 {
-                    return None; // EAGAIN/ошибка — в тестах tикнет через повтор
-                }
-                // PACKET_OUTGOING = 4: копия собственного кадра — не наши данные
-                if sa.sll_pkttype == 4 {
-                    return None;
+                    return None; // EAGAIN/ошибка — вызывающий тикнет и повторит
                 }
                 let frame = &self.buf[..n as usize];
                 let Ok((_, src, ty, payload)) = decode_eth(frame) else {
                     return None;
                 };
-                if ty != ETHERTYPE_NOSI {
+                // свой кадр (виртуальный MAC совпадает) — не чужие данные;
+                // outgoing-копии (pkttype=4) принимаем: на общем интерфейсе это
+                // единственный путь кадра к соседнему сокету
+                if src == self.mac || ty != ETHERTYPE_NOSI {
                     return None;
                 }
                 Some((payload.to_vec(), src))
