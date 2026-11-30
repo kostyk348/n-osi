@@ -24,7 +24,7 @@ mod linux {
 
     use nosi_carrier::UdpCarrier;
     use nosi_daemon::{Daemon, Handle, TunPort, DEFAULT_GRANT};
-    use nosi_l2_mesh::{handshake2, id_from_ed, Identity, RealCatalog};
+    use nosi_l2_mesh::{handshake2, id_from_ed, Identity, MeshNode, RealCatalog};
     use nosi_tun::tun::TunDevice;
 
     /// Адаптер TUN под порт демона.
@@ -128,16 +128,16 @@ mod linux {
             let res = d.handle_datagram(&pkt, from, &mut *tun.lock().unwrap(), &mut catalog, &identity, tofu);
             match res {
                 Ok(Handle::Hello { reply, peer }) => {
-                    println!("handshake: HELLO от {peer:016x}");
+                    println!("handshake: HELLO от {:016x}", u64::from_be_bytes(peer));
                     let _ = d.carrier.send_to(&reply, from);
                 }
                 Ok(Handle::Accept { peer }) => {
-                    println!("handshake: ACCEPT от {peer:016x}, отправляю свою Capability");
+                    println!("handshake: ACCEPT от {:016x}, отправляю свою Capability", u64::from_be_bytes(peer));
                     let _ = d.send_my_cap();
                 }
                 Ok(Handle::CapReceived { peer }) => {
                     sent_cap = true;
-                    println!("туннель готов: Capability от {peer:016x} подтверждена");
+                    println!("туннель готов: Capability от {:016x} подтверждена", u64::from_be_bytes(peer));
                     let _ = d.send_my_cap();
                 }
                 Ok(_) => {}

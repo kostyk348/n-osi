@@ -8,3 +8,4 @@ license = "AGPL-3.0-or-later"
 nosi-l2-mesh = { path = "../nosi-l2-mesh" }
 nosi-l3-capsule = { path = "../nosi-l3-capsule" }
 nosi-carrier = { path = "../nosi-carrier" }
+nosi-tun = { path = "../nosi-tun" }

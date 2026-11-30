@@ -222,6 +222,7 @@ dependencies = [
  "nosi-carrier",
  "nosi-l2-mesh",
  "nosi-l3-capsule",
+ "nosi-tun",
 ]
 
 [[package]]
