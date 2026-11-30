@@ -158,11 +158,19 @@ mod packet {
 
     impl PacketEthCarrier {
         /// Открыть носитель на интерфейсе (например, "eth0"); нужен CAP_NET_RAW.
-        /// Сокет открывается с protocol=ANY — EtherType фильтруется в userspace
-        /// (устойчивее: не зависит от прав на конкретный protocol-фильтр).
+        /// src-MAC кадров = MAC устройства.
         pub fn open(iface: &str) -> io::Result<Self> {
-                unsafe {
-                    let fd = libc::socket(libc::AF_PACKET, libc::SOCK_RAW, 0);
+            let mac = Self::iface_mac(iface)?;
+            Self::open_with_src(iface, mac)
+        }
+
+        /// Открыть носитель с ВИРТУАЛЬНЫМ src-MAC (два узла на одном интерфейсе
+        /// должны различаться, иначе приёмник считает кадры «своими» и отбрасывает).
+        pub fn open_with_src(iface: &str, src: EthAddr) -> io::Result<Self> {
+            unsafe {
+                // protocol=ANY: EtherType фильтруем сами (устойчивее, чем фильтр
+                // на конкретный протокол); привязка к интерфейсу по ifindex
+                let fd = libc::socket(libc::AF_PACKET, libc::SOCK_RAW, 0);
                 if fd < 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -176,11 +184,6 @@ mod packet {
                     libc::close(fd);
                     e
                 })?;
-                let mac = hw_addr(fd, iface).map_err(|e| {
-                    libc::close(fd);
-                    e
-                })?;
-                // привязка к интерфейсу и EtherType
                 let mut sa: libc::sockaddr_ll = std::mem::zeroed();
                 sa.sll_family = libc::AF_PACKET as u16;
                 sa.sll_protocol = (ETHERTYPE_NOSI).to_be();
@@ -195,8 +198,19 @@ mod packet {
                     libc::close(fd);
                     return Err(e);
                 }
-                Ok(Self { fd, mac, ifindex, buf: vec![0u8; 1518] })
+                Ok(Self { fd, mac: src, ifindex, buf: vec![0u8; 1518] })
             }
+        }
+
+        /// MAC устройства (по умолчанию src-MAC кадров).
+        pub fn iface_mac(iface: &str) -> io::Result<EthAddr> {
+            let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mac = unsafe { hw_addr(fd, iface) };
+            unsafe { libc::close(fd) };
+            mac
         }
     }
 
@@ -414,13 +428,18 @@ mod tests {
     #[ignore] // запускается только под root/CAP_NET_RAW: sudo cargo test -p nosi-eth -- --ignored
     #[cfg(target_os = "linux")]
     fn packet_eth_real_iface_loopback() {
-        // перебор интерфейсов: у каждого открываем пару raw-socket, первый успешный — цель
+        // перебор интерфейсов: пара raw-socket с РАЗНЫМИ виртуальными MAC
+        // (локально-администрируемые 02:…), первый успешный интерфейс — цель
         let mut picked = None;
         for iface in real_ifaces() {
-            match (PacketEthCarrier::open(&iface), PacketEthCarrier::open(&iface)) {
+            let macs = ([0x02, 0, 0, 0, 0, 0x01], [0x02, 0, 0, 0, 0, 0x02]);
+            match (
+                PacketEthCarrier::open_with_src(&iface, macs.0),
+                PacketEthCarrier::open_with_src(&iface, macs.1),
+            ) {
                 (Ok(a), Ok(b)) => {
                     picked = Some((a, b));
-                    eprintln!("носитель: {iface}");
+                    eprintln!("носитель: {iface} (виртуальные MAC)");
                     break;
                 }
                 (r1, r2) => {
