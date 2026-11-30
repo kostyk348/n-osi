@@ -1,0 +1,12 @@
+[package]
+name = "nosi-node"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+
+[dependencies]
+nosi-l1-link = { path = "../nosi-l1-link" }
+nosi-l2-mesh = { path = "../nosi-l2-mesh" }
+nosi-l3-capsule = { path = "../nosi-l3-capsule" }
+nosi-l4-compute = { path = "../nosi-l4-compute" }
+nosi-l5-surface = { path = "../nosi-l5-surface" }
