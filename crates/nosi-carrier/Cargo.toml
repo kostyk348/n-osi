@@ -1,0 +1,8 @@
+[package]
+name = "nosi-carrier"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+
+[dependencies]
+nosi-l2-mesh = { path = "../nosi-l2-mesh" }

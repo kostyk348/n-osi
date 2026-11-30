@@ -1,0 +1,8 @@
+[package]
+name = "nosi-tun"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

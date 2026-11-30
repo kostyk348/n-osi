@@ -7,6 +7,8 @@ members = [
     "crates/nosi-l3-capsule",
     "crates/nosi-l4-compute",
     "crates/nosi-l5-surface",
+    "crates/nosi-carrier",
+    "crates/nosi-tun",
     "crates/nosi-node",
 ]
 
