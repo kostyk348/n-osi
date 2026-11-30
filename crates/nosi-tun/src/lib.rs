@@ -68,6 +68,21 @@ pub mod tun {
             &self.name
         }
 
+        /// Сырой fd — для дублирования хэндла (dup).
+        pub fn fd(&self) -> i32 {
+            self.fd
+        }
+
+        /// Второй хэндл того же интерфейса: читающий и пишущий потоки
+        /// не делят один блокирующий read (взаимоблокировка main↔TUN исключена).
+        pub fn dup_for_read(&self) -> std::io::Result<Self> {
+            let fd = unsafe { libc::dup(self.fd) };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(Self { fd, name: self.name.clone() })
+        }
+
         pub fn read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
             let n = unsafe {
                 libc::read(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())

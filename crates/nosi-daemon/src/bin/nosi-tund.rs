@@ -61,6 +61,15 @@ mod linux {
         b.try_into().ok()
     }
 
+    struct NullTun;
+
+    impl TunPort for NullTun {
+        fn read_out(&mut self) -> Option<Vec<u8>> {
+            None
+        }
+        fn write_in(&mut self, _pkt: &[u8]) {}
+    }
+
     pub fn run() {
         let mut bind = "0.0.0.0:40817".to_string();
         let mut tun_name = "nosi0".to_string();
@@ -69,6 +78,7 @@ mod linux {
         let mut tofu = false;
         let mut serve: Option<std::path::PathBuf> = None;
         let mut bridge: Option<String> = None;
+        let mut no_tun = false;
         let mut it = std::env::args().skip(1);
         while let Some(a) = it.next() {
             match a.as_str() {
@@ -79,6 +89,7 @@ mod linux {
                 "--tofu" => tofu = true,
                 "--serve" => serve = Some(it.next().expect("--serve требует каталог").into()),
                 "--bridge" => bridge = it.next(),
+                "--no-tun" => no_tun = true,
                 other => {
                     eprintln!("неизвестный аргумент {other}; см. шапку файла");
                     std::process::exit(2);
@@ -90,139 +101,78 @@ mod linux {
         let identity = Identity::from_seed(seed);
         let node = MeshNode::from_identity(identity.clone());
         let carrier = UdpCarrier::bind(&bind).expect("bind");
-        let tun = TunDevice::open(&tun_name).expect("TUN: нужен root / CAP_NET_ADMIN");
+        let tun = if no_tun { None } else {
+            Some(TunDevice::open(&tun_name).expect("TUN: нужен root / CAP_NET_ADMIN"))
+        };
         println!(
             "nosi-tund: id={:016x} tun={} bind={}",
             u64::from_be_bytes(node.id),
-            tun.name(),
+            tun.as_ref().map(|t| t.name()).unwrap_or("(нет, --no-tun)"),
             bind
         );
 
         let daemon = Arc::new(Mutex::new(Daemon::new(node, carrier)));
-        let tun = Arc::new(Mutex::new(TunWrap { t: tun }));
 
-        // Поток TUN → капсулы: блокирующее чтение интерфейса
-        let d_tun = daemon.clone();
-        let t_tun = tun.clone();
-        std::thread::spawn(move || loop {
-            let pkt = { TunPort::read_out(&mut *t_tun.lock().unwrap()) };
-            let Some(pkt) = pkt else { continue };
-            let mut d = d_tun.lock().unwrap();
-            if let Err(e) = d.push_ip(&pkt) {
-                // нет туннеля/сессии/кредитов — пакет теряется (MVP)
-                eprintln!("push_ip: {e}");
-            }
-        });
+        // Поток TUN → капсулы: ЧИТАЮЩИЙ хэндл (dup fd) владеется потоком —
+        // блокирующий read не держит общий мьютекс (иначе main↔TUN дедлок).
+        if let Some(t) = &tun {
+            let d_tun = daemon.clone();
+            let mut reader = TunWrap { t: t.dup_for_read().expect("dup TUN fd") };
+            std::thread::spawn(move || loop {
+                match TunPort::read_out(&mut reader) {
+                    Some(pkt) => {
+                        if let Err(e) = d_tun.lock().unwrap().push_ip(&pkt) {
+                            // нет туннеля/сессии/кредитов — пакет теряется (MVP)
+                            eprintln!("push_ip: {e}");
+                        }
+                    }
+                    None => std::thread::sleep(Duration::from_millis(10)),
+                }
+            });
+        }
 
         // Сервер HTTP (--serve): запросы из туннеля → файлы каталога → ответ
         if let Some(root) = serve {
-            let d_serve = daemon.clone();
-            println!("http-сервер: каталог {:?}", root);
-            std::thread::spawn(move || loop {
-                let job = d_serve.lock().unwrap().take_http_req();
-                if let Some((id, req)) = job {
-                    let path = parse_request_path(&req).unwrap_or_default();
-                    let (status, body) = match serve_file(&root, &path) {
-                        Some(b) => ("200 OK", b),
-                        None => ("404 Not Found", b"not found".to_vec()),
-                    };
-                    let resp = http_response(status, &body);
-                    let mut d = d_serve.lock().unwrap();
-                    if let Err(e) = d.send_http(HTTP_RESP, id, &resp) {
-                        eprintln!("serve: {e}");
-                    }
-                } else {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-            });
+            nosi_daemon::spawn_server(daemon.clone(), root);
+            println!("http-сервер: запущен");
         }
 
         // Мост HTTP (--bridge): браузер → локальный TCP → туннель → сервер
         if let Some(addr) = bridge {
-            let d_bridge = daemon.clone();
-            let listener = std::net::TcpListener::bind(&addr).expect("bridge bind");
-            println!("http-мост: слушаю {addr} (только localhost!)");
-            std::thread::spawn(move || {
-                let next_id = Arc::new(AtomicU64::new(1));
-                for conn in listener.incoming() {
-                    let Ok(mut conn) = conn else { continue };
-                    let d = d_bridge.clone();
-                    let idc = next_id.clone();
-                    std::thread::spawn(move || {
-                        let id = idc.fetch_add(1, Ordering::Relaxed);
-                        // читаем запрос до конца заголовков (GET MVP)
-                        let mut buf = Vec::new();
-                        let mut chunk = [0u8; 4096];
-                        loop {
-                            use std::io::Read;
-                            match conn.read(&mut chunk) {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    buf.extend_from_slice(&chunk[..n]);
-                                    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 65536 {
-                                        break;
-                                    }
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                        {
-                            let mut d = d.lock().unwrap();
-                            if let Err(e) = d.send_http(HTTP_REQ, id, &buf) {
-                                eprintln!("bridge: {e}");
-                                return;
-                            }
-                        }
-                        // ждём ответ для этого req_id
-                        let deadline = Instant::now() + Duration::from_secs(10);
-                        loop {
-                            if Instant::now() > deadline {
-                                return;
-                            }
-                            let mut d = d.lock().unwrap();
-                            if let Some((rid, resp)) = d.take_http_resp() {
-                                if rid == id {
-                                    use std::io::Write;
-                                    let _ = conn.write_all(&resp);
-                                    let _ = conn.flush();
-                                    return;
-                                }
-                                // чужой id не наш — вернуть нельзя (однопоточность моста MVP),
-                                // запросы браузера идут последовательно
-                            }
-                            drop(d);
-                            std::thread::sleep(Duration::from_millis(2));
-                        }
-                    });
-                }
-            });
+            nosi_daemon::spawn_bridge(daemon.clone(), &addr).expect("bridge bind");
         }
 
-        // Главный цикл: карриер → диспетчер; периодический HELLO, пока нет туннеля
+        // Главный цикл: карриер → диспетчер; периодический HELLO, пока нет туннеля.
+        // ПИШУЩИЙ хэндл TUN владеется этим циклом; порядок захвата один:
+        // сначала TUN-запись, потом daemon — дедлок исключён.
+        let mut writer: Box<dyn TunPort> = match &tun {
+            Some(t) => Box::new(TunWrap { t: t.dup_for_read().expect("dup TUN fd") }),
+            None => Box::new(NullTun),
+        };
         let mut catalog = RealCatalog::new();
         let mut sent_cap = false;
         let started = Instant::now();
         loop {
+            let mut d = daemon.lock().unwrap();
             // часы демона: реальное время с запуска (мс)
-            daemon.lock().unwrap().clock_ms = started.elapsed().as_millis() as u64;
-            let _ = daemon.lock().unwrap().tick(); // ретрансмиты + пакетный ACK
+            d.clock_ms = started.elapsed().as_millis() as u64;
+            let _ = d.tick(); // ретрансмиты + пакетный ACK
             if peer.is_some() && !sent_cap {
-                let mut d = daemon.lock().unwrap();
                 if d.tunnel_ready() {
                     sent_cap = true;
                 } else {
                     let hello = handshake2::hello2(&identity);
                     let _ = d.carrier.send_to(&hello, peer.unwrap());
                 }
-                drop(d);
             }
-            let datagram = daemon.lock().unwrap().carrier.try_recv();
+            let datagram = d.carrier.try_recv();
+            drop(d);
             let Some((pkt, from)) = datagram else {
                 std::thread::sleep(Duration::from_millis(2));
                 continue;
             };
             let mut d = daemon.lock().unwrap();
-            let res = d.handle_datagram(&pkt, from, &mut *tun.lock().unwrap(), &mut catalog, &identity, tofu);
+            let res = d.handle_datagram(&pkt, from, &mut *writer, &mut catalog, &identity, tofu);
             match res {
                 Ok(Handle::Hello { reply, peer }) => {
                     println!("handshake: HELLO от {:016x}", u64::from_be_bytes(peer));
@@ -240,7 +190,6 @@ mod linux {
                 Ok(_) => {}
                 Err(e) => eprintln!("обработка: {e}"),
             }
-            let _ = Instant::now(); // цикл остаётся неблокирующим
         }
     }
 }

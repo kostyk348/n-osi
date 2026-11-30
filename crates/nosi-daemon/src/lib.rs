@@ -12,6 +12,7 @@
 
 use std::fmt;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 
 use nosi_carrier::UdpCarrier;
 use nosi_l2_mesh::{CreditLedger, HandshakeErr, MeshErr, MeshNode, NodeId};
@@ -539,6 +540,84 @@ impl Daemon {
 /// Сколько пакетов обрабатывает один вызов `pump_out` (bounded, без бесконечных циклов).
 pub const PUMP_BATCH: usize = 64;
 
+/// Сервер HTTP: запросы из туннеля → файлы каталога → ответы (санитизация путей внутри).
+pub fn spawn_server(daemon: Arc<Mutex<Daemon>>, root: std::path::PathBuf) {
+    std::thread::spawn(move || loop {
+        let job = daemon.lock().unwrap().take_http_req();
+        if let Some((id, req)) = job {
+            let path = parse_request_path(&req).unwrap_or_default();
+            let (status, body) = match serve_file(&root, &path) {
+                Some(b) => ("200 OK", b),
+                None => ("404 Not Found", b"not found".to_vec()),
+            };
+            let resp = http_response(status, &body);
+            if let Err(e) = daemon.lock().unwrap().send_http(HTTP_RESP, id, &resp) {
+                eprintln!("serve: {e}");
+            }
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    });
+}
+
+/// Мост HTTP: локальный TCP (только localhost!) → туннель → сервер.
+/// Один запрос за раз на соединение (GET MVP); req_id связывает запрос и ответ.
+pub fn spawn_bridge(daemon: Arc<Mutex<Daemon>>, addr: &str) -> std::io::Result<SocketAddr> {
+    let listener = std::net::TcpListener::bind(addr)?;
+    let local = listener.local_addr()?;
+    println!("http-мост: слушаю {local} (только localhost!)");
+    std::thread::spawn(move || {
+        let next_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let d = daemon.clone();
+            let idc = next_id.clone();
+            std::thread::spawn(move || {
+                let id = idc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // читаем запрос до конца заголовков (GET MVP)
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    use std::io::Read;
+                    match conn.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 65536 {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if let Err(e) = d.lock().unwrap().send_http(HTTP_REQ, id, &buf) {
+                    eprintln!("bridge: {e}");
+                    return;
+                }
+                // ждём ответ для этого req_id (MVP: последовательные запросы браузера)
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    if std::time::Instant::now() > deadline {
+                        return;
+                    }
+                    let mut d = d.lock().unwrap();
+                    if let Some((rid, resp)) = d.take_http_resp() {
+                        if rid == id {
+                            use std::io::Write;
+                            let _ = conn.write_all(&resp);
+                            let _ = conn.flush();
+                            return;
+                        }
+                    }
+                    drop(d);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            });
+        }
+    });
+    Ok(local)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -639,16 +718,12 @@ mod tests {
         let mut tun_a = FakeTun::new();
         let mut tun_b = FakeTun::new();
 
-        // A → B: TUN → карриер → data-путь B
+        // A → B: TUN → карриер → data-путь B (B получает право A по каналу: CAP-обмен)
         tun_a.to_tunnel.push_back(ip_pkt(0xAA));
         assert_eq!(da.pump_out(&mut tun_a).unwrap(), 1);
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut cat_b = RealCatalog::new();
-        cat_b.register(
-            ia().ed_pub_bytes(),
-            ia().x_pub.to_bytes(),
-            "a",
-        );
+        cat_b.register(ia().ed_pub_bytes(), ia().x_pub.to_bytes(), "a");
         service(&mut db, &mut tun_b, &mut cat_b, &ib(), deadline);
         assert_eq!(tun_b.delivered.len(), 1);
         assert_eq!(tun_b.delivered[0], ip_pkt(0xAA));
@@ -664,11 +739,7 @@ mod tests {
         assert_eq!(db.pump_out(&mut tun_b).unwrap(), 1);
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut cat_a = RealCatalog::new();
-        cat_a.register(
-            ib().ed_pub_bytes(),
-            ib().x_pub.to_bytes(),
-            "b",
-        );
+        cat_a.register(ib().ed_pub_bytes(), ib().x_pub.to_bytes(), "b");
         service(&mut da, &mut tun_a, &mut cat_a, &ia(), deadline);
         assert_eq!(tun_a.delivered.len(), 1);
         assert_eq!(tun_a.delivered[0], ip_pkt(0xBB));
@@ -824,6 +895,72 @@ mod tests {
         assert_eq!(serve_file(&tmp, "/../Cargo.toml"), None);
         assert_eq!(serve_file(&tmp, "/../../etc/passwd"), None);
         assert_eq!(serve_file(&tmp, "/missing.html"), None);
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// E2E моста с реальным TCP и реальным curl: spawn_bridge + spawn_server +
+    /// pump-потоки обеих сторон, запрос браузера проходит сквозь оверлей.
+    #[test]
+    fn bridge_end_to_end_with_real_tcp() {
+        if std::process::Command::new("curl").arg("--version").output().is_err() {
+            eprintln!("skip: curl недоступен");
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("nosi_bridge_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("index.html"), b"nosi-bridge-e2e-marker").unwrap();
+
+        let da = Daemon::new(MeshNode::from_identity(ia()), UdpCarrier::bind("127.0.0.1:0").unwrap());
+        let db = Daemon::new(MeshNode::from_identity(ib()), UdpCarrier::bind("127.0.0.1:0").unwrap());
+        let addr_a = da.carrier.local_addr().unwrap();
+        let addr_b = db.carrier.local_addr().unwrap();
+        let (mut da, mut db) = handshake_pair(da, db);
+        da.establish_out(db.node.id, addr_b, db.issue_tunnel_cap().unwrap(), 1_000_000);
+        db.establish_out(da.node.id, addr_a, da.issue_tunnel_cap().unwrap(), 1_000_000);
+        da.peer_session(db.node.id, addr_b);
+        db.peer_session(da.node.id, addr_a);
+
+        let mut cat_a = RealCatalog::new();
+        cat_a.register(ib().ed_pub_bytes(), ib().x_pub.to_bytes(), "b");
+        let mut cat_b = RealCatalog::new();
+        cat_b.register(ia().ed_pub_bytes(), ia().x_pub.to_bytes(), "a");
+
+        let da = Arc::new(Mutex::new(da));
+        let db = Arc::new(Mutex::new(db));
+
+        // pump-потоки: то же, что главный цикл демона (service + tick)
+        for (d, mut cat, my) in [
+            (da.clone(), cat_a, ia()),
+            (db.clone(), cat_b, ib()),
+        ] {
+            std::thread::spawn(move || loop {
+                let mut tun = FakeTun::new();
+                // датаграмма связывается до второго лока — иначе самоблокировка
+                // на временном MutexGuard внутри if let
+                let mut guard = d.lock().unwrap();
+                guard.tick();
+                let got = guard.carrier.try_recv();
+                drop(guard);
+                if let Some((pkt, from)) = got {
+                    let _ = d.lock().unwrap().handle_datagram(&pkt, from, &mut tun, &mut cat, &my, false);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            });
+        }
+
+        spawn_server(db.clone(), tmp.clone());
+        let baddr = spawn_bridge(da.clone(), "127.0.0.1:0").unwrap();
+
+        // браузерный путь: реальный curl → мост → туннель → сервер → мост → curl
+        let out = std::process::Command::new("curl")
+            .args(["-s", "--max-time", "8", &format!("http://{baddr}/")])
+            .output()
+            .expect("curl запускается");
+        let body = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            body.contains("nosi-bridge-e2e-marker"),
+            "ожидали маркер в ответе, получили: {body:?}"
+        );
         std::fs::remove_dir_all(&tmp).ok();
     }
 
