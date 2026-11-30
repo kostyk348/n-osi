@@ -25,14 +25,25 @@
 | `nosi-l4-compute` | L4 | декларативные правила, интерлоки fail-closed, watchdog, журнал + state_hash |
 | `nosi-l5-surface` | L5 | микро-ВМ (8 опкодов, топливо, стек ≤16), SoA-сцена, дельты по 10 байт |
 | `nosi-carrier` | транспорт | **UDP-карриер**: N-OSI поверх обычного интернета (одна датаграмма = один L2-конверт) |
-| `nosi-daemon` | склейка | **демон-ядро M3 ч.2**: цикл TUN ↔ капсулы ↔ карриер, права от пира, кредиты, replay на приёме; порт `TunPort` тестируется fake-TUN'ом |
+| `nosi-daemon` | склейка | **демон M3**: цикл TUN ↔ капсулы ↔ карриер, CAP-обмен правами по защищённому каналу, TOFU-закрепление пиров (флаг `--tofu`), кредиты, replay на приёме; бинарник `nosi-tund` |
 | `nosi-tun` | адаптер | **TUN Linux**: виртуальный интерфейс `nosi0` (ioctl TUNSETIFF), IP-стек не трогается |
 | `nosi-node` | демо | полный путь «кнопка Пуск» + интеграционные тесты |
+
+## Поднятие туннеля на Linux (два узла)
+
+```bash
+cargo build --release -p nosi-daemon
+# узел A (root/CAP_NET_ADMIN):
+sudo target/release/nosi-tund --bind 0.0.0.0:40817 --tun nosi0 --key-hex <64hex> --peer <B_IP>:40817 --tofu &
+sudo ip addr add 10.66.0.1/30 dev nosi0 && sudo ip link set nosi0 mtu 1400 up
+# узел B — зеркально (10.66.0.2, --peer <A_IP>:40817)
+# проверка: ping 10.66.0.2   → капсула 125 Б + подписанное право → ChaCha20-Poly1305 → UDP → обратно
+```
 
 ## Быстрый старт
 
 ```bash
-cargo test --workspace        # 51 тест — все инварианты уровней
+cargo test --workspace        # 56 тестов — все инварианты уровней
 cargo run -p nosi-node        # трасса L5→L3→L2→L1→L3→L4→L5 с числами
 cargo test --release -p nosi-l3-capsule -- --ignored --nocapture   # бенч: 68 нс/капсула
 cargo test --release -p nosi-carrier -- --ignored --nocapture      # бенч: 535 Мбит/с наивного карриера (loopback, 1200 Б)
@@ -50,8 +61,9 @@ CI гоняет тесты на ubuntu и windows, плюс отдельная �
 | M1 bootstrap: каталог пиров, хэндшейк, кредиты | ✅ |
 | M2 крипта: Ed25519 + X25519 + ChaCha20-Poly1305, подписанные Capability | ✅ |
 | M3 ч.1 UDP-карриер + TUN-адаптер + CI | ✅ |
-| M3 ч.2 демон-склейка: ядро цикла TUN ↔ капсулы ↔ карриер (roundtrip через UDP, fake-TUN) | ✅ ядро |
-| M3 ч.3 бинарник демона + e2e-тест TUN-пинга в CI под root | 🔧 в работе |
+| M3 ч.2 демон-склейка: ядро цикла TUN ↔ капсулы ↔ карриер (roundtrip через UDP, fake-TUN) | ✅ |
+| M3 ч.3 бинарник `nosi-tund` + e2e в CI: два реальных TUN, ping через оверлей — **0% потерь, ~0.03 мс** | ✅ |
+| M3 ч.4 ретрансмиты, ACK-возврат кредитов, симуляция потерь 30% | 🔧 в работе |
 | M4 HTTP-мост: сайты из обычного браузера | план |
 | M5 raw-Ethernet L1 (LAN без IP), нормализация трафика | план |
 
