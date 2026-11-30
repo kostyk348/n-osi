@@ -5,6 +5,7 @@ edition = "2021"
 license = "AGPL-3.0-or-later"
 
 [dependencies]
+ed25519-dalek = "2"
 nosi-l1-link = { path = "../nosi-l1-link" }
 nosi-l2-mesh = { path = "../nosi-l2-mesh" }
 nosi-l3-capsule = { path = "../nosi-l3-capsule" }

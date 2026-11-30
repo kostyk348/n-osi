@@ -226,6 +226,10 @@ dependencies = [
 [[package]]
 name = "nosi-l3-capsule"
 version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "sha2",
+]
 
 [[package]]
 name = "nosi-l4-compute"
@@ -239,6 +243,7 @@ version = "0.1.0"
 name = "nosi-node"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "nosi-l1-link",
  "nosi-l2-mesh",
  "nosi-l3-capsule",

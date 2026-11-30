@@ -1,5 +1,6 @@
 //! M1: холодный старт двух узлов: каталог → хэндшейк → bootstrap-кредиты → обмен капсулой.
 
+use ed25519_dalek::SigningKey;
 use nosi_l1_link::{frame, GuardedLink};
 use nosi_l2_mesh::handshake;
 use nosi_l2_mesh::{CreditLedger, MeshNode, PeerCatalog, BOOTSTRAP_CREDITS};
@@ -30,8 +31,11 @@ fn cold_start_then_talk() {
     assert_eq!(ledger.balance(a.id, b.id), BOOTSTRAP_CREDITS);
     assert_eq!(ledger.balance(b.id, a.id), BOOTSTRAP_CREDITS);
 
-    // теперь A шлёт капсулу B тем же путём, что в демо
-    let cap = Capability { token: [7u8; 16], resource: 1, op: OP_START, uses: 1, expires_ms: 2000 };
+    // теперь A шлёт капсулу B с подписанным Capability
+    let owner_b = SigningKey::from_bytes(&[9u8; 32]);
+    let cap = sign_capability(&owner_b, 1, OP_START, 1, 2000);
+    let mut caps_b = CapabilityStore::new();
+    caps_b.set_owner(1, cap.signer);
     let capsule =
         Capsule { schema_id: SCHEMA_DEMO_SETPOINT, seq: 1, ttl_ms: 2000, cap, payload: vec![OP_START, 0, 0] };
     let inner = encode(&capsule);
@@ -41,5 +45,7 @@ fn cold_start_then_talk() {
     link_b.set_link_key();
     let pkt2 = link_b.accept(&frame(0, 1, 1, &pkt)).unwrap();
     let (_, inner2) = b.receive(&pkt2).unwrap();
-    assert_eq!(parse(&inner2).unwrap(), capsule);
+    let got = parse(&inner2).unwrap();
+    caps_b.validate_and_spend(&got.cap, 100).unwrap();
+    assert_eq!(got, capsule);
 }

@@ -3,8 +3,9 @@
 
 use nosi_l1_link::{frame, GuardedLink};
 use nosi_l2_mesh::{CreditLedger, MeshNode};
+use ed25519_dalek::SigningKey;
 use nosi_l3_capsule::{
-    encode, parse, Capability, CapabilityStore, Capsule, ReplayGuard, OP_START,
+    encode, parse, CapabilityStore, Capsule, ReplayGuard, sign_capability, OP_START,
     SCHEMA_DEMO_SETPOINT,
 };
 use nosi_l4_compute::{Engine, Interlocks, Limits};
@@ -43,10 +44,11 @@ fn main() {
         click.kind, click.arg, fuel_left
     );
 
-    // --- L3: капсула с Capability (B выдал A право START на pump1) ---------------
-    let cap = Capability { token: [7u8; 16], resource: 0x0001_0003, op: OP_START, uses: 1, expires_ms: 2000 };
+    // --- L3: капсула с подписанным Capability (B — владелец pump1) ---------------
+    let owner_b = SigningKey::from_bytes(&[9u8; 32]);
+    let cap = sign_capability(&owner_b, 0x0001_0003, OP_START, 1, 2000);
     let mut caps_b = CapabilityStore::new();
-    caps_b.issue(cap);
+    caps_b.set_owner(0x0001_0003, cap.signer);
     let capsule = Capsule {
         schema_id: SCHEMA_DEMO_SETPOINT,
         seq: click.arg as u64,
@@ -82,10 +84,8 @@ fn main() {
     // --- L3 на B: replay + Capability (часы B: now = 100 мс) -----------------------
     let mut replay_b = ReplayGuard::new();
     replay_b.check(got.seq).expect("не replay");
-    caps_b
-        .validate_and_spend(&got.cap.token, got.cap.resource, got.cap.op, 100)
-        .expect("Capability валидна");
-    println!("[L3] seq монотонный, Capability подтверждена (uses сожжены)");
+    caps_b.validate_and_spend(&got.cap, 100).expect("Capability валидна");
+    println!("[L3] seq монотонный, подпись владельца проверена (uses сожжены)");
 
     // --- L4 на B: интерлоки и исполнение ------------------------------------------
     let mut locks = Interlocks::new();

@@ -1,19 +1,24 @@
 //! L3 — Capability & Causal State Bus (N-OSI).
 //!
-//! State Capsule — фиксированная схема, 44 байта заголовка, big-endian:
-//! `schema_id u32 | flags u16 | seq u64 | ttl_ms u16 | cap_token [u8;16] |
+//! State Capsule — фиксированная схема, 124 байта заголовка, big-endian:
+//! `schema_id u32 | flags u16 | seq u64 | ttl_ms u16 | signer [u8;32] | sig [u8;64] |
 //!  cap_resource u32 | cap_op u8 | cap_uses u8 | cap_expires_ms u32 | payload_len u16 | payload`
 //!
 //! Инварианты уровня:
 //! * строгий парсинг: неизвестный флаг/схема, лишние байты, payload не по схеме — отброс;
 //! * причинность: seq строго монотонный по потоку — replay отбрасывается;
-//! * права: капсула без валидного Capability под конкретное (ресурс, операция) отбрасывается.
+//! * права: право на действие подписано **владельцем ресурса** (Ed25519 по
+//!   `nosi-cap ‖ resource ‖ op ‖ uses ‖ expires`). Нет владельца в реестре,
+//!   чужая/поддельная подпись, просрочка или исчерпанные использования — отброс.
+//!   Одноразовость: приёмник ведёт остаток использований по каждой подписи.
 
 use std::collections::HashMap;
 use std::fmt;
 
+use ed25519_dalek::{Signer, SigningKey, Verifier};
+
 pub const SCHEMA_DEMO_SETPOINT: u32 = 1;
-pub const HDR_LEN: usize = 44;
+pub const HDR_LEN: usize = 124;
 /// Зарезервировано: любой установленный бит флагов = ошибка парсинга.
 pub const FLAG_KNOWN_MASK: u16 = 0;
 
@@ -44,8 +49,8 @@ impl fmt::Display for CapsuleErr {
             CapsuleErr::UnknownSchema => "неизвестная схема",
             CapsuleErr::BadPayload => "payload не по схеме",
             CapsuleErr::Replay => "повтор старой капсулы (replay)",
-            CapsuleErr::NoCapability => "нет такого Capability",
-            CapsuleErr::BadCapability => "Capability не под это действие",
+            CapsuleErr::NoCapability => "владелец ресурса не зарегистрирован",
+            CapsuleErr::BadCapability => "подпись Capability не прошла / не под это действие",
             CapsuleErr::Exhausted => "использования Capability исчерпаны",
         };
         f.write_str(s)
@@ -53,13 +58,46 @@ impl fmt::Display for CapsuleErr {
 }
 impl std::error::Error for CapsuleErr {}
 
+/// Право на действие: подпись владельца ресурса. `sig` покрывает
+/// resource/op/uses/expires — подделка любого поля ломает подпись.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capability {
-    pub token: [u8; 16],
+    pub signer: [u8; 32],
+    pub sig: [u8; 64],
     pub resource: u32,
     pub op: u8,
     pub uses: u8,
     pub expires_ms: u32,
+}
+
+fn cap_message(cap: &Capability) -> Vec<u8> {
+    let mut m = Vec::with_capacity(8 + 4 + 1 + 1 + 4);
+    m.extend_from_slice(b"nosi-cap");
+    m.extend_from_slice(&cap.resource.to_be_bytes());
+    m.push(cap.op);
+    m.push(cap.uses);
+    m.extend_from_slice(&cap.expires_ms.to_be_bytes());
+    m
+}
+
+/// Владелец ресурса подписывает право на (ресурс, операция) с лимитом uses и ttl.
+pub fn sign_capability(
+    ed: &SigningKey,
+    resource: u32,
+    op: u8,
+    uses: u8,
+    expires_ms: u32,
+) -> Capability {
+    let unsigned = Capability {
+        signer: ed.verifying_key().to_bytes(),
+        sig: [0u8; 64],
+        resource,
+        op,
+        uses,
+        expires_ms,
+    };
+    let sig = ed.sign(&cap_message(&unsigned)).to_bytes();
+    Capability { sig, ..unsigned }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,7 +116,8 @@ pub fn encode(c: &Capsule) -> Vec<u8> {
     b.extend_from_slice(&0u16.to_be_bytes());
     b.extend_from_slice(&c.seq.to_be_bytes());
     b.extend_from_slice(&c.ttl_ms.to_be_bytes());
-    b.extend_from_slice(&c.cap.token);
+    b.extend_from_slice(&c.cap.signer);
+    b.extend_from_slice(&c.cap.sig);
     b.extend_from_slice(&c.cap.resource.to_be_bytes());
     b.push(c.cap.op);
     b.push(c.cap.uses);
@@ -96,13 +135,13 @@ pub fn parse(buf: &[u8]) -> Result<Capsule, CapsuleErr> {
     let flags = u16::from_be_bytes(buf[4..6].try_into().unwrap());
     let seq = u64::from_be_bytes(buf[6..14].try_into().unwrap());
     let ttl_ms = u16::from_be_bytes(buf[14..16].try_into().unwrap());
-    let mut token = [0u8; 16];
-    token.copy_from_slice(&buf[16..32]);
-    let resource = u32::from_be_bytes(buf[32..36].try_into().unwrap());
-    let op = buf[36];
-    let uses = buf[37];
-    let expires_ms = u32::from_be_bytes(buf[38..42].try_into().unwrap());
-    let plen = u16::from_be_bytes(buf[42..44].try_into().unwrap()) as usize;
+    let signer: [u8; 32] = buf[16..48].try_into().unwrap();
+    let sig: [u8; 64] = buf[48..112].try_into().unwrap();
+    let resource = u32::from_be_bytes(buf[112..116].try_into().unwrap());
+    let op = buf[116];
+    let uses = buf[117];
+    let expires_ms = u32::from_be_bytes(buf[118..122].try_into().unwrap());
+    let plen = u16::from_be_bytes(buf[122..124].try_into().unwrap()) as usize;
 
     if flags & !FLAG_KNOWN_MASK != 0 {
         return Err(CapsuleErr::UnknownFlag);
@@ -129,7 +168,7 @@ pub fn parse(buf: &[u8]) -> Result<Capsule, CapsuleErr> {
         schema_id,
         seq,
         ttl_ms,
-        cap: Capability { token, resource, op, uses, expires_ms },
+        cap: Capability { signer, sig, resource, op, uses, expires_ms },
         payload,
     })
 }
@@ -157,44 +196,45 @@ impl ReplayGuard {
     }
 }
 
-/// Реестр выданных Capability. Валидация = конкретный (ресурс, операция),
-/// не истёк, есть использования; трата сжигает использование.
+/// Реестр: ресурс → владелец (ed_pub) + остаток использований по каждой подписи.
 pub struct CapabilityStore {
-    caps: HashMap<[u8; 16], Capability>,
+    owners: HashMap<u32, [u8; 32]>,
+    spent: HashMap<[u8; 64], u8>,
 }
 
 impl CapabilityStore {
     pub fn new() -> Self {
-        Self { caps: HashMap::new() }
+        Self { owners: HashMap::new(), spent: HashMap::new() }
     }
 
-    pub fn issue(&mut self, c: Capability) {
-        self.caps.insert(c.token, c);
+    /// Владелец ресурса закрепляет свой публичный ключ.
+    pub fn set_owner(&mut self, resource: u32, ed_pub: [u8; 32]) {
+        self.owners.insert(resource, ed_pub);
     }
 
-    pub fn validate_and_spend(
-        &mut self,
-        token: &[u8; 16],
-        resource: u32,
-        op: u8,
-        now_ms: u32,
-    ) -> Result<(), CapsuleErr> {
-        let Some(c) = self.caps.get_mut(token) else {
+    /// Проверка права и списание одного использования.
+    /// Подпись полностью сожжённого права остаётся в `spent` со значением 0 —
+    /// «воскрешение» права из повторной капсулы невозможно.
+    pub fn validate_and_spend(&mut self, cap: &Capability, now_ms: u32) -> Result<(), CapsuleErr> {
+        let Some(&owner) = self.owners.get(&cap.resource) else {
             return Err(CapsuleErr::NoCapability);
         };
-        if c.resource != resource || c.op != op {
+        if owner != cap.signer {
             return Err(CapsuleErr::BadCapability);
         }
-        if now_ms >= c.expires_ms {
+        let Ok(vk) = ed25519_dalek::VerifyingKey::from_bytes(&cap.signer) else {
+            return Err(CapsuleErr::BadCapability);
+        };
+        let sig = ed25519_dalek::Signature::from_bytes(&cap.sig);
+        vk.verify(&cap_message(cap), &sig).map_err(|_| CapsuleErr::BadCapability)?;
+        if now_ms >= cap.expires_ms {
             return Err(CapsuleErr::BadCapability);
         }
-        if c.uses == 0 {
+        let rem = self.spent.entry(cap.sig).or_insert(cap.uses);
+        if *rem == 0 {
             return Err(CapsuleErr::Exhausted);
         }
-        c.uses -= 1;
-        if c.uses == 0 {
-            self.caps.remove(token); // одноразовый токен сожжён
-        }
+        *rem -= 1;
         Ok(())
     }
 }
@@ -203,8 +243,12 @@ impl CapabilityStore {
 mod tests {
     use super::*;
 
+    fn owner() -> SigningKey {
+        SigningKey::from_bytes(&[9u8; 32])
+    }
+
     fn cap() -> Capability {
-        Capability { token: [7u8; 16], resource: 0x0001_0003, op: OP_START, uses: 1, expires_ms: 2000 }
+        sign_capability(&owner(), 0x0001_0003, OP_START, 1, 2000)
     }
 
     fn capsule() -> Capsule {
@@ -264,18 +308,23 @@ mod tests {
     #[test]
     fn capability_lifecycle() {
         let mut store = CapabilityStore::new();
-        // нет токена
-        assert_eq!(store.validate_and_spend(&[7u8; 16], 0x0001_0003, OP_START, 100), Err(CapsuleErr::NoCapability));
-        store.issue(cap());
-        // не под ту операцию
-        assert_eq!(store.validate_and_spend(&[7u8; 16], 0x0001_0003, OP_STOP, 100), Err(CapsuleErr::BadCapability));
-        // не под тот ресурс
-        assert_eq!(store.validate_and_spend(&[7u8; 16], 0x9999, OP_START, 100), Err(CapsuleErr::BadCapability));
-        // просрочен
-        assert_eq!(store.validate_and_spend(&[7u8; 16], 0x0001_0003, OP_START, 2000), Err(CapsuleErr::BadCapability));
-        // валидно; uses=1 — токен сгорает после первой траты
-        store.validate_and_spend(&[7u8; 16], 0x0001_0003, OP_START, 100).unwrap();
-        assert_eq!(store.validate_and_spend(&[7u8; 16], 0x0001_0003, OP_START, 100), Err(CapsuleErr::NoCapability));
+        let c = cap();
+        // владелец ресурса не зарегистрирован
+        assert_eq!(store.validate_and_spend(&c, 100), Err(CapsuleErr::NoCapability));
+        store.set_owner(0x0001_0003, c.signer);
+        // чужой подписант
+        let mut forged = c;
+        forged.signer = [1u8; 32];
+        assert_eq!(store.validate_and_spend(&forged, 100), Err(CapsuleErr::BadCapability));
+        // подделанное поле (uses поднят) ломает подпись
+        let mut tampered = c;
+        tampered.uses = 9;
+        assert_eq!(store.validate_and_spend(&tampered, 100), Err(CapsuleErr::BadCapability));
+        // просрочено (проверка до списания)
+        assert_eq!(store.validate_and_spend(&c, 2000), Err(CapsuleErr::BadCapability));
+        // валидно; uses=1 — подпись сгорает после первой траты и не воскресает
+        store.validate_and_spend(&c, 100).unwrap();
+        assert_eq!(store.validate_and_spend(&c, 100), Err(CapsuleErr::Exhausted));
     }
 
     /// Бенч: 1 млн разборов капсулы.

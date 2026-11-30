@@ -1,10 +1,15 @@
 //! Интеграционные проверки инвариантов N-OSI на полном пути A → B.
 
+use ed25519_dalek::SigningKey;
 use nosi_l1_link::{frame, FrameErr, GuardedLink};
 use nosi_l2_mesh::{CreditLedger, MeshErr, MeshNode};
 use nosi_l3_capsule::*;
 use nosi_l4_compute::{Engine, Interlocks, Limits};
 use nosi_l5_surface::{Op, Vm, VmErr, VecEventPort};
+
+fn owner() -> SigningKey {
+    SigningKey::from_bytes(&[9u8; 32])
+}
 
 fn keypair() -> (MeshNode, MeshNode, [u8; 32]) {
     let key_a = [1u8; 32];
@@ -17,7 +22,7 @@ fn capsule(seq: u64) -> Capsule {
         schema_id: SCHEMA_DEMO_SETPOINT,
         seq,
         ttl_ms: 2000,
-        cap: Capability { token: [7u8; 16], resource: 0x0001_0003, op: OP_START, uses: 1, expires_ms: 2000 },
+        cap: sign_capability(&owner(), 0x0001_0003, OP_START, 1, 2000),
         payload: vec![OP_START, 0, 0],
     }
 }
@@ -31,7 +36,7 @@ fn happy_path_start_button() {
     let mut ledger = CreditLedger::new();
     ledger.grant(a.id, b.id, 4096);
     let mut caps_b = CapabilityStore::new();
-    caps_b.issue(capsule(1042).cap);
+    caps_b.set_owner(0x0001_0003, capsule(1042).cap.signer);
 
     let inner = encode(&capsule(1042));
     ledger.consume(a.id, b.id, (24 + inner.len() + 8) as u64).unwrap();
@@ -43,7 +48,7 @@ fn happy_path_start_button() {
 
     let mut replay = ReplayGuard::new();
     replay.check(got.seq).unwrap();
-    caps_b.validate_and_spend(&got.cap.token, got.cap.resource, got.cap.op, 100).unwrap();
+    caps_b.validate_and_spend(&got.cap, 100).unwrap();
 
     let mut locks = Interlocks::new();
     locks.set_bounds(0x0001_0003, Limits { min: 0, max: 1000 });
@@ -61,14 +66,12 @@ fn replayed_capsule_is_dropped() {
 }
 
 #[test]
-fn single_use_capability_burns_token() {
+fn single_use_signature_burns_out() {
     let mut caps = CapabilityStore::new();
-    caps.issue(capsule(1).cap);
-    caps.validate_and_spend(&[7u8; 16], 0x0001_0003, OP_START, 100).unwrap();
-    assert_eq!(
-        caps.validate_and_spend(&[7u8; 16], 0x0001_0003, OP_START, 100),
-        Err(CapsuleErr::NoCapability)
-    );
+    let c = capsule(1).cap;
+    caps.set_owner(c.resource, c.signer);
+    caps.validate_and_spend(&c, 100).unwrap();
+    assert_eq!(caps.validate_and_spend(&c, 100), Err(CapsuleErr::Exhausted));
 }
 
 #[test]
