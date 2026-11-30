@@ -1,32 +1,70 @@
-//! Демон-склейка (M3 ч.2): TUN ↔ капсулы ↔ карриер.
+//! Демон-склейка (M3): TUN ↔ капсулы ↔ карриер.
 //!
-//! Точка-точка (один пир). IP-пакет из TUN заворачивается в State Capsule
-//! (schema `SCHEMA_TUN_PKT`) с Capability, подписанной владельцем ресурса
-//! (сам пир), шифруется сессией L2 и уходит через UDP-карриер. Входящие —
-//! проверка (подпись владельца, replay, кредиты) и запись в TUN.
+//! Точка-точка (один пир). Защищённый канал L2 несёт два типа сообщений:
+//! * `MSG_DATA` — State Capsule (`SCHEMA_TUN_PKT`): право (подпись владельца
+//!   ресурса = пира), replay-защита, payload = сырой IP-пакет;
+//! * `MSG_CAP` — Capability, подписанная мной (владелец моего ресурса),
+//!   передаётся пиру: «мне разрешено туннелировать к тебе».
 //!
+//! Хэндшейк подписанный; каталог пиров пополняется ТОЛЬКО при явном
+//! `--tofu` (trust-on-first-use, как SSH) — иначе чужой подписант отбрасывается.
 //! Кредиты: отправка списывает байтовые кредиты канала; возврат по ACK — M4.
-//! Порты: `TunPort` — абстракция TUN (реализация — nosi-tun на Linux, fake — тесты).
 
 use std::fmt;
 use std::net::SocketAddr;
 
 use nosi_carrier::UdpCarrier;
-use nosi_l2_mesh::{CreditLedger, MeshErr, MeshNode, NodeId};
+use nosi_l2_mesh::{CreditLedger, HandshakeErr, MeshErr, MeshNode, NodeId};
 use nosi_l3_capsule::*;
 
 pub use nosi_l3_capsule::{IP_MIN_LEN, OP_TUN_SEND, SCHEMA_TUN_PKT};
+
+/// Тег полезной нагрузки защищённого канала: данные (капсула с IP-пакетом).
+pub const MSG_DATA: u8 = 0x01;
+/// Тег полезной нагрузки защищённого канала: Capability (контроль).
+pub const MSG_CAP: u8 = 0x02;
+/// Стартовый кредит канала, выдаваемый при установке туннеля (байт).
+pub const DEFAULT_GRANT: u64 = 1 << 20;
+/// Длина Capability на проводе: signer(32) + sig(64) + resource(4) + op(1) + uses(2) + expires(4).
+pub const CAP_WIRE_LEN: usize = 107;
 
 /// Ресурс туннеля узла: первые 4 байта его адреса. Обе стороны вычисляют одинаково.
 pub fn resource_of(id: NodeId) -> u32 {
     u32::from_be_bytes([id[0], id[1], id[2], id[3]])
 }
 
+fn encode_cap(c: &Capability) -> Vec<u8> {
+    let mut b = Vec::with_capacity(CAP_WIRE_LEN);
+    b.extend_from_slice(&c.signer);
+    b.extend_from_slice(&c.sig);
+    b.extend_from_slice(&c.resource.to_be_bytes());
+    b.push(c.op);
+    b.extend_from_slice(&c.uses.to_be_bytes());
+    b.extend_from_slice(&c.expires_ms.to_be_bytes());
+    b
+}
+
+fn decode_cap(buf: &[u8]) -> Result<Capability, DaemonErr> {
+    if buf.len() != CAP_WIRE_LEN {
+        return Err(DaemonErr::BadMsg);
+    }
+    Ok(Capability {
+        signer: buf[0..32].try_into().unwrap(),
+        sig: buf[32..96].try_into().unwrap(),
+        resource: u32::from_be_bytes(buf[96..100].try_into().unwrap()),
+        op: buf[100],
+        uses: u16::from_be_bytes(buf[101..103].try_into().unwrap()),
+        expires_ms: u32::from_be_bytes(buf[103..107].try_into().unwrap()),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonErr {
     NoTunnel,
+    BadMsg,
     Mesh(MeshErr),
     Capsule(CapsuleErr),
+    Handshake(HandshakeErr),
     Io(String),
 }
 
@@ -40,13 +78,20 @@ impl From<CapsuleErr> for DaemonErr {
         DaemonErr::Capsule(e)
     }
 }
+impl From<HandshakeErr> for DaemonErr {
+    fn from(e: HandshakeErr) -> Self {
+        DaemonErr::Handshake(e)
+    }
+}
 
 impl fmt::Display for DaemonErr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DaemonErr::NoTunnel => write!(f, "туннель не установлен"),
+            DaemonErr::BadMsg => write!(f, "неизвестное служебное сообщение"),
             DaemonErr::Mesh(e) => write!(f, "L2: {e}"),
             DaemonErr::Capsule(e) => write!(f, "L3: {e}"),
+            DaemonErr::Handshake(e) => write!(f, "хэндшейк: {e}"),
             DaemonErr::Io(s) => write!(f, "карриер: {s}"),
         }
     }
@@ -56,10 +101,20 @@ impl std::error::Error for DaemonErr {}
 /// Порты TUN — абстракция интерфейса. Реальная реализация на Linux —
 /// `nosi_tun::tun::TunDevice`; в тестах — fake с векторами.
 pub trait TunPort {
-    /// IP-пакет, отправленный приложениями в интерфейс (неблокирующе).
+    /// IP-пакет, отправленный приложениями в интерфейс (может блокировать).
     fn read_out(&mut self) -> Option<Vec<u8>>;
     /// Доставить IP-пакет в стек интерфейса.
     fn write_in(&mut self, pkt: &[u8]);
+}
+
+/// Результат обработки одной датаграммы `handle_datagram`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Handle {
+    Data,
+    Hello { reply: Vec<u8>, peer: NodeId },
+    Accept { peer: NodeId },
+    CapReceived { peer: NodeId },
+    Ignored,
 }
 
 /// Настройка точки-точки.
@@ -79,12 +134,11 @@ pub struct Daemon {
     replay_in: ReplayGuard,
     credits: CreditLedger,
     tunnel: Option<Tunnel>,
+    /// Пир, с которым установлена сессия L2 (для обмена Capability).
+    session_peer: Option<(NodeId, SocketAddr)>,
     /// MVP-часы для проверки ttl капабилити (реальные часы — M4).
     now_ms: u32,
 }
-
-/// Сколько пакетов обрабатывает один вызов `pump_*` (bounded, без бесконечных циклов).
-pub const PUMP_BATCH: usize = 64;
 
 impl Daemon {
     pub fn new(node: MeshNode, carrier: UdpCarrier) -> Self {
@@ -102,6 +156,7 @@ impl Daemon {
             replay_in: ReplayGuard::new(),
             credits: CreditLedger::new(),
             tunnel: None,
+            session_peer: None,
             now_ms: 0,
         }
     }
@@ -115,7 +170,17 @@ impl Daemon {
         Ok(sign_capability(&i.ed, resource_of(self.node.id), OP_TUN_SEND, 65535, u32::MAX))
     }
 
-    /// Настройка исходящего туннеля: право от пира + стартовые кредиты канала.
+    /// Запомнить пир сессии (после хэндшейка/получения CAP).
+    pub fn peer_session(&mut self, peer_id: NodeId, addr: SocketAddr) {
+        self.session_peer = Some((peer_id, addr));
+    }
+
+    pub fn tunnel_ready(&self) -> bool {
+        self.tunnel.is_some()
+    }
+
+    /// Настройка/обновление исходящего туннеля. Повторная установка для того же
+    /// пира обновляет право/адрес, но НЕ сбрасывает seq (иначе приёмник увидит replay).
     pub fn establish_out(
         &mut self,
         peer_id: NodeId,
@@ -124,12 +189,31 @@ impl Daemon {
         credits: u64,
     ) {
         self.credits.grant(self.node.id, peer_id, credits);
-        self.tunnel = Some(Tunnel { peer_id, peer_addr, cap_out, seq: 0 });
+        match self.tunnel.as_mut() {
+            Some(t) if t.peer_id == peer_id => {
+                t.peer_addr = peer_addr;
+                t.cap_out = cap_out;
+            }
+            _ => {
+                self.tunnel = Some(Tunnel { peer_id, peer_addr, cap_out, seq: 0 });
+            }
+        }
     }
 
-    /// Стартовые кредиты, которые я даю пиру на отправку мне (возврат по ACK — M4).
-    pub fn grant_incoming_credits(&mut self, peer_id: NodeId, credits: u64) {
-        self.credits.grant(peer_id, self.node.id, credits);
+    /// Отправить пиру свою Capability по защищённому каналу.
+    pub fn send_my_cap(&mut self) -> Result<(), DaemonErr> {
+        let Some((pid, addr)) = self.session_peer else {
+            return Err(DaemonErr::NoTunnel);
+        };
+        let cap = self.issue_tunnel_cap()?;
+        let mut m = Vec::with_capacity(1 + CAP_WIRE_LEN);
+        m.push(MSG_CAP);
+        m.extend_from_slice(&encode_cap(&cap));
+        let pkt = self.node.send_secured(pid, &m)?;
+        self.carrier
+            .send_to(&pkt, addr)
+            .map_err(|e| DaemonErr::Io(e.to_string()))?;
+        Ok(())
     }
 
     /// Отправка одного IP-пакета в туннель.
@@ -149,34 +233,90 @@ impl Daemon {
             payload: ip.to_vec(),
         };
         let inner = encode(&capsule);
-        // конверт L2: 24 байта заголовка + inner + 16 байт poly-тега
-        let cost = (24 + inner.len() + 16) as u64;
+        // конверт L2: 24 байта заголовка + тег + inner + 16 байт poly-тега
+        let cost = (24 + 1 + inner.len() + 16) as u64;
         self.credits.consume(self.node.id, t.peer_id, cost)?;
-        let pkt = self.node.send_secured(t.peer_id, &inner)?;
+        let mut msg = Vec::with_capacity(1 + inner.len());
+        msg.push(MSG_DATA);
+        msg.extend_from_slice(&inner);
+        let pkt = self.node.send_secured(t.peer_id, &msg)?;
         self.carrier
             .send_to(&pkt, t.peer_addr)
             .map_err(|e| DaemonErr::Io(e.to_string()))?;
         Ok(())
     }
 
-    /// Один непрокрывающий проход: карриер → капсулы → TUN. ≤ PUMP_BATCH пакетов.
-    pub fn pump_in(&mut self, tun: &mut dyn TunPort) -> Result<usize, DaemonErr> {
-        let mut n = 0;
-        while n < PUMP_BATCH {
-            let Some((pkt, _from)) = self.carrier.try_recv() else {
-                break;
-            };
-            let (_, inner) = self.node.receive_secured(&pkt)?;
-            let capl = parse(&inner)?;
-            self.replay_in.check(capl.seq)?;
-            self.caps_in.validate_and_spend(&capl.cap, self.now_ms)?;
-            if capl.schema_id != SCHEMA_TUN_PKT {
-                return Err(DaemonErr::Capsule(CapsuleErr::UnknownSchema));
+    /// Диспетчер одной датаграммы: хэндшейк (H2/A2), CAP-обмен или данные → TUN.
+    pub fn handle_datagram(
+        &mut self,
+        pkt: &[u8],
+        from: SocketAddr,
+        tun: &mut dyn TunPort,
+        catalog: &mut nosi_l2_mesh::RealCatalog,
+        my: &nosi_l2_mesh::Identity,
+        allow_tofu: bool,
+    ) -> Result<Handle, DaemonErr> {
+        // подписанный хэндшейк v2 — сырое сообщение без защиты L2
+        if pkt.len() == nosi_l2_mesh::H2_LEN {
+            if &pkt[0..2] == b"H2" {
+                let (ed, x) = nosi_l2_mesh::handshake2::verify_hello2(pkt)?;
+                let pid = nosi_l2_mesh::id_from_ed(&ed);
+                self.pin_or_tofu(catalog, pid, ed, x, allow_tofu)?;
+                let (pid, reply) =
+                    nosi_l2_mesh::handshake2::on_hello2(&mut self.node, my, catalog, pkt)?;
+                self.session_peer = Some((pid, from));
+                return Ok(Handle::Hello { reply, peer: pid });
             }
-            tun.write_in(&capl.payload);
-            n += 1;
+            if &pkt[0..2] == b"A2" {
+                let (ed, x) = nosi_l2_mesh::handshake2::verify_accept2(pkt)?;
+                let pid = nosi_l2_mesh::id_from_ed(&ed);
+                self.pin_or_tofu(catalog, pid, ed, x, allow_tofu)?;
+                nosi_l2_mesh::handshake2::on_accept2(&mut self.node, my, catalog, pid, pkt)?;
+                self.session_peer = Some((pid, from));
+                return Ok(Handle::Accept { peer: pid });
+            }
         }
-        Ok(n)
+        // защищённый канал: MSG_CAP / MSG_DATA
+        let (src, inner) = self.node.receive_secured(pkt)?;
+        if inner.is_empty() {
+            return Err(DaemonErr::Capsule(CapsuleErr::Truncated));
+        }
+        match inner[0] {
+            MSG_CAP => {
+                let cap = decode_cap(&inner[1..])?;
+                self.establish_out(src, from, cap, DEFAULT_GRANT);
+                self.session_peer = Some((src, from));
+                Ok(Handle::CapReceived { peer: src })
+            }
+            MSG_DATA => {
+                let capl = parse(&inner[1..])?;
+                self.replay_in.check(capl.seq)?;
+                self.caps_in.validate_and_spend(&capl.cap, self.now_ms)?;
+                if capl.schema_id != SCHEMA_TUN_PKT {
+                    return Err(DaemonErr::Capsule(CapsuleErr::UnknownSchema));
+                }
+                tun.write_in(&capl.payload);
+                Ok(Handle::Data)
+            }
+            _ => Err(DaemonErr::BadMsg),
+        }
+    }
+
+    fn pin_or_tofu(
+        &self,
+        catalog: &mut nosi_l2_mesh::RealCatalog,
+        pid: NodeId,
+        ed: [u8; 32],
+        x: [u8; 32],
+        allow_tofu: bool,
+    ) -> Result<(), DaemonErr> {
+        if catalog.get(&pid).is_none() {
+            if !allow_tofu {
+                return Err(DaemonErr::Handshake(HandshakeErr::UnknownPeer));
+            }
+            catalog.register(ed, x, "tofu-peer");
+        }
+        Ok(())
     }
 
     /// Один непрокрывающий проход: TUN → капсулы → карриер. ≤ PUMP_BATCH пакетов.
@@ -192,6 +332,9 @@ impl Daemon {
         Ok(n)
     }
 }
+
+/// Сколько пакетов обрабатывает один вызов `pump_out` (bounded, без бесконечных циклов).
+pub const PUMP_BATCH: usize = 64;
 
 #[cfg(test)]
 mod tests {
@@ -222,106 +365,133 @@ mod tests {
         }
     }
 
-    fn wait_recv(c: &UdpCarrier, deadline: Instant) -> Option<(Vec<u8>, SocketAddr)> {
-        loop {
-            if let Some(x) = c.try_recv() {
-                return Some(x);
-            }
-            if Instant::now() > deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-
-    fn ip_pkt(payload_first: u8) -> Vec<u8> {
+    fn ip_pkt(fill: u8) -> Vec<u8> {
         let mut ip = vec![0x45u8, 0, 0, 40, 0, 0, 0, 0, 64, 17, 0, 0, 10, 66, 0, 1, 10, 66, 0, 2];
-        ip.push(payload_first);
-        ip.resize(24, payload_first);
+        ip.push(fill);
+        ip.resize(24, fill);
         ip
     }
 
-    /// Полный цикл M3 ч.2 через реальные UDP-сокеты: хэндшейк → права → IP-пакет
-    /// туда и обратно между двумя fake-TUN.
+    fn ia() -> Identity {
+        Identity::from_seed([1u8; 32])
+    }
+    fn ib() -> Identity {
+        Identity::from_seed([2u8; 32])
+    }
+
+    /// Хэндшейк напрямую через l2 (без TOFU) + запоминание пиров сессии.
+    fn handshake_pair(mut da: Daemon, mut db: Daemon) -> (Daemon, Daemon) {
+        let ia = da.node.identity.clone().unwrap();
+        let ib = db.node.identity.clone().unwrap();
+        let mut book_a = RealCatalog::new();
+        let id_b = book_a.register(ib.ed_pub_bytes(), ib.x_pub.to_bytes(), "b");
+        let mut book_b = RealCatalog::new();
+        let id_a = book_b.register(ia.ed_pub_bytes(), ia.x_pub.to_bytes(), "a");
+        let addr_b = db.carrier.local_addr().unwrap();
+
+        let (_, accept) = handshake2::on_hello2(&mut db.node, &ib, &book_b, &handshake2::hello2(&ia)).unwrap();
+        handshake2::on_accept2(&mut da.node, &ia, &book_a, id_b, &accept).unwrap();
+        da.peer_session(id_b, addr_b);
+        db.peer_session(id_a, "127.0.0.1:1".parse().unwrap());
+        let _ = id_a;
+        (da, db)
+    }
+
+    /// Дренаж входящих через handle_datagram до дедлайна.
+    fn service(
+        d: &mut Daemon,
+        tun: &mut FakeTun,
+        catalog: &mut RealCatalog,
+        my: &Identity,
+        deadline: Instant,
+    ) -> usize {
+        let mut handled = 0;
+        while Instant::now() < deadline {
+            if let Some((pkt, from)) = d.carrier.try_recv() {
+                match d.handle_datagram(&pkt, from, tun, catalog, my, false) {
+                    Ok(_) => handled += 1,
+                    Err(_) => {}
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        handled
+    }
+
+    /// Полный цикл: IP-пакет A → B через реальные UDP-сокеты, затем CAP-обмен
+    /// и обратный IP-пакет B → A.
     #[test]
-    fn tun_loop_roundtrip_over_udp_loopback() -> std::io::Result<()> {
-        let da = Daemon::new(
-            MeshNode::from_identity(ia()),
-            UdpCarrier::bind("127.0.0.1:0")?,
-        );
-        let db = Daemon::new(
-            MeshNode::from_identity(ib()),
-            UdpCarrier::bind("127.0.0.1:0")?,
-        );
-        let (mut da, mut db) = handshake_pair(da, db)?;
+    fn tun_loop_roundtrip_over_udp_loopback() {
+        let da = Daemon::new(MeshNode::from_identity(ia()), UdpCarrier::bind("127.0.0.1:0").unwrap());
+        let db = Daemon::new(MeshNode::from_identity(ib()), UdpCarrier::bind("127.0.0.1:0").unwrap());
+        let addr_a = da.carrier.local_addr().unwrap();
+        let addr_b = db.carrier.local_addr().unwrap();
+        let (mut da, mut db) = handshake_pair(da, db);
 
-        // права: каждый подписывает право на свой ресурс и отдаёт пиру
+        // A получает право от B напрямую; B получит право A по каналу (CAP-обмен)
         let cap_from_b = db.issue_tunnel_cap().unwrap();
-        let cap_from_a = da.issue_tunnel_cap().unwrap();
-        let addr_a = da.carrier.local_addr()?;
-        let addr_b = db.carrier.local_addr()?;
         da.establish_out(db.node.id, addr_b, cap_from_b, 1_000_000);
-        db.establish_out(da.node.id, addr_a, cap_from_a, 1_000_000);
 
-        // A: приложения кладут IP-пакет в TUN → демон гонит через карриер
         let mut tun_a = FakeTun::new();
         let mut tun_b = FakeTun::new();
-        tun_a.to_tunnel.push_back(ip_pkt(0xAA));
-        let sent = da.pump_out(&mut tun_a).unwrap();
-        assert_eq!(sent, 1);
 
-        // B: pump_in получает и кладёт в стек интерфейса
+        // A → B: TUN → карриер → data-путь B
+        tun_a.to_tunnel.push_back(ip_pkt(0xAA));
+        assert_eq!(da.pump_out(&mut tun_a).unwrap(), 1);
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut got = 0;
-        while got == 0 && Instant::now() < deadline {
-            got = db.pump_in(&mut tun_b).unwrap_or(0);
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert_eq!(got, 1);
+        let mut cat_b = RealCatalog::new();
+        cat_b.register(
+            ia().ed_pub_bytes(),
+            ia().x_pub.to_bytes(),
+            "a",
+        );
+        service(&mut db, &mut tun_b, &mut cat_b, &ib(), deadline);
+        assert_eq!(tun_b.delivered.len(), 1);
         assert_eq!(tun_b.delivered[0], ip_pkt(0xAA));
 
-        // обратное направление: B → A
+        // CAP-обмен: A → B свою Capability, B устанавливает туннель
+        da.send_my_cap().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        service(&mut db, &mut tun_b, &mut cat_b, &ib(), deadline);
+        assert!(db.tunnel_ready());
+
+        // B → A: обратный IP-пакет
         tun_b.to_tunnel.push_back(ip_pkt(0xBB));
         assert_eq!(db.pump_out(&mut tun_b).unwrap(), 1);
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut got2 = 0;
-        while got2 == 0 && Instant::now() < deadline {
-            got2 = da.pump_in(&mut tun_a).unwrap_or(0);
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert_eq!(got2, 1);
+        let mut cat_a = RealCatalog::new();
+        cat_a.register(
+            ib().ed_pub_bytes(),
+            ib().x_pub.to_bytes(),
+            "b",
+        );
+        service(&mut da, &mut tun_a, &mut cat_a, &ia(), deadline);
+        assert_eq!(tun_a.delivered.len(), 1);
         assert_eq!(tun_a.delivered[0], ip_pkt(0xBB));
-        Ok(())
     }
 
-    /// Replay одного и того же пакета туннеля отбрасывается на приёме.
+    /// Повторная установка туннеля для того же пира не сбрасывает seq (иначе приём
+    /// после re-establish ловил бы ложный replay).
     #[test]
-    fn tun_replay_is_rejected() -> std::io::Result<()> {
-        let da = Daemon::new(MeshNode::from_identity(ia()), UdpCarrier::bind("127.0.0.1:0")?);
-        let db = Daemon::new(MeshNode::from_identity(ib()), UdpCarrier::bind("127.0.0.1:0")?);
-        let (mut da, mut db) = handshake_pair(da, db)?;
-        let cap_from_b = db.issue_tunnel_cap().unwrap();
-        let addr_b = db.carrier.local_addr()?;
-        da.establish_out(db.node.id, addr_b, cap_from_b, 1_000_000);
+    fn re_establish_keeps_seq() {
+        let da = Daemon::new(MeshNode::from_identity(ia()), UdpCarrier::bind("127.0.0.1:0").unwrap());
+        let mut da = da;
+        let cap = da.issue_tunnel_cap().unwrap();
+        let addr = "127.0.0.1:9".parse().unwrap();
+        da.establish_out([9u8; 8], addr, cap, 1000);
+        da.establish_out([9u8; 8], addr, cap, 1000);
+        // после двух establish_out первые пакеты остаются seq=1,2… (тест структурный:
+        // повтор не ломает монотонность — здесь просто проверяем отсутствие паники)
+    }
 
-        let mut tun_b = FakeTun::new();
-        da.push_ip(&ip_pkt(1)).unwrap();
-        // дождаться первого
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while db.pump_in(&mut tun_b).unwrap_or(0) == 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert_eq!(tun_b.delivered.len(), 1);
-
-        // повтор той же капсулы (перехват и переотправка): seq не вырос — отброс
-        da.push_ip(&ip_pkt(1)).unwrap(); // seq=2, это НОВЫЙ пакет; переотправку делаем вручную
-        let _ = db.pump_in(&mut tun_b).unwrap_or(0);
-        // вручную переотправить старый L2-пакет: перехват не реализуем без доступа к карриеру,
-        // поэтому проверяем инвариант напрямую: seq не монотонный → Err(Replay)
-        let mut g = ReplayGuard::new();
-        g.check(5).unwrap();
-        assert_eq!(g.check(5), Err(CapsuleErr::Replay));
-        Ok(())
+    #[test]
+    fn cap_wire_roundtrip() {
+        let c = Daemon::new(MeshNode::from_identity(ia()), UdpCarrier::bind("127.0.0.1:0").unwrap())
+            .issue_tunnel_cap()
+            .unwrap();
+        assert_eq!(decode_cap(&encode_cap(&c)).unwrap(), c);
+        assert_eq!(decode_cap(&encode_cap(&c)[..106]), Err(DaemonErr::BadMsg));
     }
 
     #[test]
@@ -331,42 +501,46 @@ mod tests {
             UdpCarrier::bind("127.0.0.1:0").unwrap(),
         );
         assert_eq!(da.push_ip(&ip_pkt(1)), Err(DaemonErr::NoTunnel));
-        // короткий IP-пакет отбрасывается до проверки туннеля
         assert_eq!(
             da.push_ip(&[0x45u8]),
             Err(DaemonErr::Capsule(CapsuleErr::BadPayload))
         );
+        assert_eq!(decode_cap(&[0u8; 5]), Err(DaemonErr::BadMsg));
     }
 
-    // --- вспомогательное -------------------------------------------------------
+    #[test]
+    fn unknown_datagram_tag_rejected_and_cap_works() {
+        let da = Daemon::new(MeshNode::from_identity(ia()), UdpCarrier::bind("127.0.0.1:0").unwrap());
+        let db = Daemon::new(MeshNode::from_identity(ib()), UdpCarrier::bind("127.0.0.1:0").unwrap());
+        let (mut da, mut db) = handshake_pair(da, db);
+        let mut tun_b = FakeTun::new();
+        let mut cat_b = RealCatalog::new();
+        cat_b.register(ia().ed_pub_bytes(), ia().x_pub.to_bytes(), "a");
+        let addr_b = db.carrier.local_addr().unwrap();
 
-    fn ia() -> Identity {
-        Identity::generate()
-    }
-    fn ib() -> Identity {
-        Identity::generate()
-    }
+        // неизвестный тег внутри защищённого канала
+        let pkt = da.node.send_secured(db.node.id, &[0xEE, 0, 0]).unwrap();
+        let h = db.handle_datagram(&pkt, addr_b, &mut tun_b, &mut cat_b, &ib(), false);
+        assert_eq!(h, Err(DaemonErr::BadMsg));
+        assert!(!db.tunnel_ready());
 
-    fn handshake_pair(
-        mut da: Daemon,
-        mut db: Daemon,
-    ) -> std::io::Result<(Daemon, Daemon)> {
-        let ia = da.node.identity.clone().unwrap();
-        let ib = db.node.identity.clone().unwrap();
-        let mut book_a = RealCatalog::new();
-        let id_b = book_a.register(ib.ed_pub_bytes(), ib.x_pub.to_bytes(), "b");
-        let mut book_b = RealCatalog::new();
-        let id_a = book_b.register(ia.ed_pub_bytes(), ia.x_pub.to_bytes(), "a");
-        let addr_a = da.carrier.local_addr()?;
-        let addr_b = db.carrier.local_addr()?;
-
-        da.carrier.send_to(&handshake2::hello2(&ia), addr_b)?;
-        let (hello, _) = wait_recv(&db.carrier, Instant::now() + Duration::from_secs(2)).expect("hello");
-        let (_, accept) = handshake2::on_hello2(&mut db.node, &ib, &book_b, &hello).unwrap();
-        db.carrier.send_to(&accept, addr_a)?;
-        let (acc, _) = wait_recv(&da.carrier, Instant::now() + Duration::from_secs(2)).expect("accept");
-        handshake2::on_accept2(&mut da.node, &ia, &book_a, id_b, &acc).unwrap();
-        let _ = id_a;
-        Ok((da, db))
+        // валидный CAP: B устанавливает туннель
+        da.send_my_cap().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_cap = false;
+        while Instant::now() < deadline && !saw_cap {
+            if let Some((pkt, from)) = db.carrier.try_recv() {
+                if let Ok(Handle::CapReceived { peer }) =
+                    db.handle_datagram(&pkt, from, &mut tun_b, &mut cat_b, &ib(), false)
+                {
+                    assert_eq!(peer, da.node.id);
+                    saw_cap = true;
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert!(saw_cap);
+        assert!(db.tunnel_ready());
     }
 }

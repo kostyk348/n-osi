@@ -27,3 +27,27 @@ jobs:
         run: |
           TC="$(ls -d "$HOME"/.rustup/toolchains/*/bin | head -1)"
           sudo env "PATH=$TC:/usr/local/bin:/usr/bin:/bin" "$TC/cargo" test -p nosi-tun -- --ignored
+
+  tun-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: e2e — два TUN, ping через оверлей
+        run: |
+          cargo build --release -p nosi-daemon
+          KA=1111111111111111111111111111111111111111111111111111111111111111
+          KB=2222222222222222222222222222222222222222222222222222222222222222
+          sudo target/release/nosi-tund --bind 127.0.0.1:41001 --tun nosi0 --key-hex "$KA" --peer 127.0.0.1:41002 --tofu > daemon_a.log 2>&1 &
+          sudo target/release/nosi-tund --bind 127.0.0.1:41002 --tun nosi1 --key-hex "$KB" --peer 127.0.0.1:41001 --tofu > daemon_b.log 2>&1 &
+          sleep 2
+          sudo ip addr add 10.66.0.1/30 dev nosi0
+          sudo ip addr add 10.66.0.2/30 dev nosi1
+          sudo ip link set nosi0 mtu 1400 up
+          sudo ip link set nosi1 mtu 1400 up
+          sleep 4
+          echo "--- daemon_a ---"; cat daemon_a.log
+          echo "--- daemon_b ---"; cat daemon_b.log
+          ping -c 3 -W 2 10.66.0.2
+          ping -c 3 -W 2 10.66.0.1
+          pkill -f nosi-tund || true

@@ -522,6 +522,14 @@ impl Identity {
     pub fn id(&self) -> NodeId {
         id_from_ed(&self.ed_pub_bytes())
     }
+
+    /// Детерминированная идентичность из 32-байтового сида (CLI, e2e-тесты).
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        let ed = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let x = x25519_dalek::StaticSecret::from(seed);
+        let x_pub = x25519_dalek::PublicKey::from(&x);
+        Self { ed, x, x_pub }
+    }
 }
 
 /// Адрес из Ed25519-публичного ключа (SHA-256, первые 8 байт).
@@ -659,6 +667,16 @@ pub mod handshake2 {
     /// Инициатор: собирает подписанный HELLO2.
     pub fn hello2(id: &Identity) -> Vec<u8> {
         h2_build(DOM_A, id)
+    }
+
+    /// Публичная верификация HELLO2 (для TOFU-диспетчера демона).
+    pub fn verify_hello2(buf: &[u8]) -> Result<([u8; 32], [u8; 32]), HandshakeErr> {
+        h2_parse_verify(DOM_A, buf)
+    }
+
+    /// Публичная верификация ACCEPT2 (для TOFU-диспетчера демона).
+    pub fn verify_accept2(buf: &[u8]) -> Result<([u8; 32], [u8; 32]), HandshakeErr> {
+        h2_parse_verify(DOM_B, buf)
     }
 
     /// Приёмная сторона: подпись, pin в каталоге, сессия; ответ — подписанный ACCEPT2.
