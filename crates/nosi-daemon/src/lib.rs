@@ -23,6 +23,8 @@ pub use nosi_l3_capsule::{IP_MIN_LEN, OP_TUN_SEND, SCHEMA_TUN_PKT};
 pub const MSG_DATA: u8 = 0x01;
 /// Тег полезной нагрузки защищённого канала: Capability (контроль).
 pub const MSG_CAP: u8 = 0x02;
+/// Тег полезной нагрузки защищённого канала: ACK полученных seq (контроль).
+pub const MSG_ACK: u8 = 0x03;
 /// Стартовый кредит канала, выдаваемый при установке туннеля (байт).
 pub const DEFAULT_GRANT: u64 = 1 << 20;
 /// Длина Capability на проводе: signer(32) + sig(64) + resource(4) + op(1) + uses(2) + expires(4).
@@ -114,7 +116,18 @@ pub enum Handle {
     Hello { reply: Vec<u8>, peer: NodeId },
     Accept { peer: NodeId },
     CapReceived { peer: NodeId },
+    Ack,
     Ignored,
+}
+
+/// Ненадтверждённый исходящий пакет туннеля.
+struct Unacked {
+    seq: u64,
+    sent_at: u64,
+    tries: u8,
+    cost: u64,
+    peer_addr: SocketAddr,
+    pkt: Vec<u8>,
 }
 
 /// Настройка точки-точки.
@@ -138,6 +151,18 @@ pub struct Daemon {
     session_peer: Option<(NodeId, SocketAddr)>,
     /// MVP-часы для проверки ttl капабилити (реальные часы — M4).
     now_ms: u32,
+    /// Неподтверждённые пакеты (ретрансмиты до max_retx, потом дроп).
+    unacked: std::collections::VecDeque<Unacked>,
+    /// Полученные seq, ждущие пакетного ACK.
+    ack_pending: Vec<u64>,
+    /// MVP-часы демона: вызывающий код устанавливает (bin — реальное время, тесты — вручную).
+    pub clock_ms: u64,
+    /// Таймаут ретрансмита, мс.
+    pub retx_timeout_ms: u64,
+    /// Максимум ретрансмиссий одного пакета; дальше — дроп.
+    pub max_retx: u8,
+    /// Пакеты, брошенные после исчерпания ретрансмиссий.
+    pub loss_dropped: u64,
 }
 
 impl Daemon {
@@ -158,6 +183,12 @@ impl Daemon {
             tunnel: None,
             session_peer: None,
             now_ms: 0,
+            unacked: std::collections::VecDeque::new(),
+            ack_pending: Vec::new(),
+            clock_ms: 0,
+            retx_timeout_ms: 200,
+            max_retx: 3,
+            loss_dropped: 0,
         }
     }
 
@@ -177,6 +208,16 @@ impl Daemon {
 
     pub fn tunnel_ready(&self) -> bool {
         self.tunnel.is_some()
+    }
+
+    /// Баланс кредитов «я → пир».
+    pub fn credits_balance_to(&self, peer: NodeId) -> u64 {
+        self.credits.balance(self.node.id, peer)
+    }
+
+    /// Число неподтверждённых пакетов.
+    pub fn unacked_len(&self) -> usize {
+        self.unacked.len()
     }
 
     /// Настройка/обновление исходящего туннеля. Повторная установка для того же
@@ -243,7 +284,64 @@ impl Daemon {
         self.carrier
             .send_to(&pkt, t.peer_addr)
             .map_err(|e| DaemonErr::Io(e.to_string()))?;
+        self.unacked.push_back(Unacked {
+            seq: t.seq,
+            sent_at: self.clock_ms,
+            tries: 0,
+            cost,
+            peer_addr: t.peer_addr,
+            pkt,
+        });
         Ok(())
+    }
+
+    /// Прогон часов и служебной работы: ретрансмиты + пакетный ACK.
+    /// Вызывающий код заранее выставляет `clock_ms` (bin — реальное время; тесты — вручную).
+    /// Возвращает число ретрансмиссий.
+    pub fn tick(&mut self) -> Result<usize, DaemonErr> {
+        let now = self.clock_ms;
+        // ретрансмиты: сначала решаем, что пересылать (чистая фаза), затем шлём
+        let mut resend: Vec<Unacked> = Vec::new();
+        let mut keep: std::collections::VecDeque<Unacked> = Default::default();
+        while let Some(mut u) = self.unacked.pop_front() {
+            if now.saturating_sub(u.sent_at) >= self.retx_timeout_ms {
+                if u.tries >= self.max_retx {
+                    self.loss_dropped += 1;
+                    continue; // исчерпан — дроп
+                }
+                u.tries += 1;
+                u.sent_at = now;
+                resend.push(u);
+            } else {
+                keep.push_back(u);
+            }
+        }
+        let retx = resend.len();
+        for u in &resend {
+            self.carrier
+                .send_to(&u.pkt, u.peer_addr)
+                .map_err(|e| DaemonErr::Io(e.to_string()))?;
+        }
+        self.unacked.extend(resend);
+        self.unacked.extend(keep);
+
+        // пакетный ACK по всем обработанным seq
+        if !self.ack_pending.is_empty() {
+            if let Some((pid, addr)) = self.session_peer {
+                let mut body = Vec::with_capacity(2 + self.ack_pending.len() * 8);
+                body.push(MSG_ACK);
+                body.push(self.ack_pending.len().min(255) as u8);
+                for s in self.ack_pending.iter().take(255) {
+                    body.extend_from_slice(&s.to_be_bytes());
+                }
+                let pkt = self.node.send_secured(pid, &body)?;
+                self.carrier
+                    .send_to(&pkt, addr)
+                    .map_err(|e| DaemonErr::Io(e.to_string()))?;
+                self.ack_pending.clear();
+            }
+        }
+        Ok(retx)
     }
 
     /// Диспетчер одной датаграммы: хэндшейк (H2/A2), CAP-обмен или данные → TUN.
@@ -296,7 +394,24 @@ impl Daemon {
                     return Err(DaemonErr::Capsule(CapsuleErr::UnknownSchema));
                 }
                 tun.write_in(&capl.payload);
+                self.ack_pending.push(capl.seq);
                 Ok(Handle::Data)
+            }
+            MSG_ACK => {
+                let n = *inner.get(1).ok_or(DaemonErr::BadMsg)? as usize;
+                if inner.len() != 2 + n * 8 {
+                    return Err(DaemonErr::BadMsg);
+                }
+                for i in 0..n {
+                    let seq =
+                        u64::from_be_bytes(inner[2 + i * 8..2 + (i + 1) * 8].try_into().unwrap());
+                    if let Some(pos) = self.unacked.iter().position(|u| u.seq == seq) {
+                        let u = self.unacked.remove(pos).unwrap();
+                        // ACK = возврат кредитов канала (получатель подтвердил приём)
+                        self.credits.refund(self.node.id, src, u.cost);
+                    }
+                }
+                Ok(Handle::Ack)
             }
             _ => Err(DaemonErr::BadMsg),
         }
@@ -469,6 +584,85 @@ mod tests {
         service(&mut da, &mut tun_a, &mut cat_a, &ia(), deadline);
         assert_eq!(tun_a.delivered.len(), 1);
         assert_eq!(tun_a.delivered[0], ip_pkt(0xBB));
+    }
+
+    /// Ретрансмиты и кредиты на явных часах (без реального времени — детерминированно):
+    /// ACK возвращает кредиты; потерянный ACK → ретрансмиссии → дроп после max_retx;
+    /// дубликат ретрансмита отбрасывается replay-защитой приёмника.
+    #[test]
+    fn retx_and_credit_refund_on_ack() {
+        let da = Daemon::new(MeshNode::from_identity(ia()), UdpCarrier::bind("127.0.0.1:0").unwrap());
+        let db = Daemon::new(MeshNode::from_identity(ib()), UdpCarrier::bind("127.0.0.1:0").unwrap());
+        let addr_a = da.carrier.local_addr().unwrap();
+        let addr_b = db.carrier.local_addr().unwrap();
+        let (mut da, mut db) = handshake_pair(da, db);
+        da.establish_out(db.node.id, addr_b, db.issue_tunnel_cap().unwrap(), 100_000);
+        da.peer_session(db.node.id, addr_b);
+        db.peer_session(da.node.id, addr_a);
+
+        let mut tun_b = FakeTun::new();
+        let mut cat_b = RealCatalog::new();
+        cat_b.register(ia().ed_pub_bytes(), ia().x_pub.to_bytes(), "a");
+        let mut cat_a = RealCatalog::new();
+        cat_a.register(ib().ed_pub_bytes(), ib().x_pub.to_bytes(), "b");
+
+        // отправка при clock=0; кредит списан (конверт 24 + тег 1 + капсула 125+24 + тег poly 16)
+        let cost: u64 = (24 + 1 + 125 + 24 + 16) as u64;
+        da.push_ip(&ip_pkt(7)).unwrap();
+        assert_eq!(da.credits_balance_to(db.node.id), 100_000 - cost);
+
+        // B получил → ACK отправлен при его тике
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && tun_b.delivered.is_empty() {
+            if let Some((pkt, from)) = db.carrier.try_recv() {
+                let _ = db.handle_datagram(&pkt, from, &mut tun_b, &mut cat_b, &ib(), false);
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(tun_b.delivered.len(), 1);
+        db.clock_ms = 100;
+        db.tick().unwrap(); // пакетный ACK уходит к A
+
+        // A получил ACK → пакет подтверждён, кредит возвращён
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !da.unacked.is_empty() {
+            if let Some((pkt, from)) = da.carrier.try_recv() {
+                let _ = da.handle_datagram(&pkt, from, &mut tun_b, &mut cat_b, &ib(), false);
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(da.unacked_len(), 0);
+        assert_eq!(da.credits_balance_to(db.node.id), 100_000); // полный возврат по ACK
+
+        // второй пакет: его ACK «теряется» (мы не обслуживаем вход A)
+        da.push_ip(&ip_pkt(8)).unwrap();
+        assert_eq!(da.credits_balance_to(db.node.id), 100_000 - cost);
+        da.clock_ms = 400;
+        assert_eq!(da.tick().unwrap(), 1); // первая ретрансмиссия
+        da.clock_ms = 700;
+        assert_eq!(da.tick().unwrap(), 1);
+        da.clock_ms = 1000;
+        assert_eq!(da.tick().unwrap(), 1);
+        da.clock_ms = 1300;
+        assert_eq!(da.tick().unwrap(), 0); // исчерпаны 3 попытки → дроп
+        assert_eq!(da.loss_dropped, 1);
+        assert_eq!(da.unacked_len(), 0);
+
+        // все копии второго пакета доходят, но доставляется ровно одна
+        // (первая — в TUN, остальные — replay-отброс без ACK)
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Some((pkt, from)) = db.carrier.try_recv() {
+                let _ = db.handle_datagram(&pkt, from, &mut tun_b, &mut cat_b, &ib(), false);
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(tun_b.delivered.iter().filter(|p| **p == ip_pkt(8)).count(), 1);
+        // кредит за неподтверждённый пакет не возвращён
+        assert_eq!(da.credits_balance_to(db.node.id), 100_000 - cost);
     }
 
     /// Повторная установка туннеля для того же пира не сбрасывает seq (иначе приём

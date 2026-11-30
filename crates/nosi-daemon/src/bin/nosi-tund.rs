@@ -108,7 +108,11 @@ mod linux {
         // Главный цикл: карриер → диспетчер; периодический HELLO, пока нет туннеля
         let mut catalog = RealCatalog::new();
         let mut sent_cap = false;
+        let started = Instant::now();
         loop {
+            // часы демона: реальное время с запуска (мс)
+            daemon.lock().unwrap().clock_ms = started.elapsed().as_millis() as u64;
+            let _ = daemon.lock().unwrap().tick(); // ретрансмиты + пакетный ACK
             if peer.is_some() && !sent_cap {
                 let mut d = daemon.lock().unwrap();
                 if d.tunnel_ready() {

@@ -43,7 +43,7 @@ sudo ip addr add 10.66.0.1/30 dev nosi0 && sudo ip link set nosi0 mtu 1400 up
 ## Быстрый старт
 
 ```bash
-cargo test --workspace        # 56 тестов — все инварианты уровней
+cargo test --workspace        # 57 тестов — все инварианты уровней
 cargo run -p nosi-node        # трасса L5→L3→L2→L1→L3→L4→L5 с числами
 cargo test --release -p nosi-l3-capsule -- --ignored --nocapture   # бенч: 68 нс/капсула
 cargo test --release -p nosi-carrier -- --ignored --nocapture      # бенч: 535 Мбит/с наивного карриера (loopback, 1200 Б)
@@ -63,7 +63,7 @@ CI гоняет тесты на ubuntu и windows, плюс отдельная �
 | M3 ч.1 UDP-карриер + TUN-адаптер + CI | ✅ |
 | M3 ч.2 демон-склейка: ядро цикла TUN ↔ капсулы ↔ карриер (roundtrip через UDP, fake-TUN) | ✅ |
 | M3 ч.3 бинарник `nosi-tund` + e2e в CI: два реальных TUN, ping через оверлей — **0% потерь, ~0.03 мс** | ✅ |
-| M3 ч.4 ретрансмиты, ACK-возврат кредитов, симуляция потерь 30% | 🔧 в работе |
+| M3 ч.4 надёжность: ретрансмиты ≤3 на явных часах, пакетный ACK, **возврат кредитов по ACK**, дубликаты гасятся replay'ем | ✅ (детерминированные тесты; симуляция потерь 30% — M4) |
 | M4 HTTP-мост: сайты из обычного браузера | план |
 | M5 raw-Ethernet L1 (LAN без IP), нормализация трафика | план |
 
