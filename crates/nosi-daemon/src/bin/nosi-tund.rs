@@ -25,11 +25,8 @@ mod linux {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use nosi_carrier::UdpCarrier;
-    use nosi_daemon::{
-        http_response, parse_request_path, serve_file, Daemon, Handle, TunPort, DEFAULT_GRANT,
-        HTTP_REQ, HTTP_RESP,
-    };
-    use nosi_l2_mesh::{handshake2, id_from_ed, Identity, MeshNode, RealCatalog};
+    use nosi_daemon::{Daemon, Handle, TunPort};
+    use nosi_l2_mesh::{handshake2, Identity, MeshNode, RealCatalog};
     use nosi_tun::tun::TunDevice;
 
     /// Адаптер TUN под порт демона.
@@ -137,10 +134,10 @@ mod linux {
             println!("http-сервер: запущен");
         }
 
-        // Мост HTTP (--bridge): браузер → локальный TCP → туннель → сервер
-        if let Some(addr) = bridge {
-            nosi_daemon::spawn_bridge(daemon.clone(), &addr).expect("bridge bind");
-        }
+        // Мост HTTP (--bridge): браузер → локальный TCP → туннель → сервер.
+        // Цель моста — настроенный --peer; его id узнаётся в хэндшейке, поэтому
+        // мост поднимается лениво, при первом ACCEPT.
+        let mut bridge_started = false;
 
         // Главный цикл: карриер → диспетчер; периодический HELLO, пока нет туннеля.
         // ПИШУЩИЙ хэндл TUN владеется этим циклом; порядок захвата один:
@@ -180,12 +177,20 @@ mod linux {
                 }
                 Ok(Handle::Accept { peer }) => {
                     println!("handshake: ACCEPT от {:016x}, отправляю свою Capability", u64::from_be_bytes(peer));
-                    let _ = d.send_my_cap();
+                    let _ = d.send_my_cap(peer);
+                    if let Some(addr) = bridge.take() {
+                        if !bridge_started {
+                            bridge_started = true;
+                            let bd = daemon.clone();
+                            nosi_daemon::spawn_bridge(bd, &addr, peer).expect("bridge bind");
+                            println!("http-мост: слушаю {addr}");
+                        }
+                    }
                 }
                 Ok(Handle::CapReceived { peer }) => {
                     sent_cap = true;
                     println!("туннель готов: Capability от {:016x} подтверждена", u64::from_be_bytes(peer));
-                    let _ = d.send_my_cap();
+                    let _ = d.send_my_cap(peer);
                 }
                 Ok(_) => {}
                 Err(e) => eprintln!("обработка: {e}"),

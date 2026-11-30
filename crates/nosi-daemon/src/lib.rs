@@ -10,6 +10,7 @@
 //! `--tofu` (trust-on-first-use, как SSH) — иначе чужой подписант отбрасывается.
 //! Кредиты: отправка списывает байтовые кредиты канала; возврат по ACK — M4.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -169,8 +170,9 @@ pub enum Handle {
     Ignored,
 }
 
-/// Ненадтверждённый исходящий пакет туннеля.
+/// Ненадтверждённый исходящий пакет туннеля (seq уникален в рамках пары пиров).
 struct Unacked {
+    peer_id: NodeId,
     seq: u64,
     sent_at: u64,
     tries: u8,
@@ -191,19 +193,21 @@ pub struct Tunnel {
 pub struct Daemon {
     pub node: MeshNode,
     pub carrier: Box<dyn CarrierPort>,
-    /// Реестр прав входящих: ресурс (мой) → я сам (владелец).
+    /// Реестр прав входящих: ресурс (мой или пира) → владелец (ed_pub).
     caps_in: CapabilityStore,
-    replay_in: ReplayGuard,
+    /// Replay-защита per-peer: seq монотонный в рамках пары пиров.
+    replay_in: HashMap<NodeId, ReplayGuard>,
     credits: CreditLedger,
-    tunnel: Option<Tunnel>,
-    /// Пир, с которым установлена сессия L2 (для обмена Capability).
-    session_peer: Option<(NodeId, SocketAddr)>,
+    /// Туннели по пирам (многопользовательский режим M4 ч.3).
+    tunnels: HashMap<NodeId, Tunnel>,
+    /// Пиры с установленной сессией L2: id → адрес карриера.
+    sessions: HashMap<NodeId, SocketAddr>,
     /// MVP-часы для проверки ttl капабилити (реальные часы — M4).
     now_ms: u32,
     /// Неподтверждённые пакеты (ретрансмиты до max_retx, потом дроп).
     unacked: std::collections::VecDeque<Unacked>,
-    /// Полученные seq, ждущие пакетного ACK.
-    ack_pending: Vec<u64>,
+    /// Полученные (пир, seq), ждущие пакетного ACK.
+    ack_pending: Vec<(NodeId, u64)>,
     /// MVP-часы демона: вызывающий код устанавливает (bin — реальное время, тесты — вручную).
     pub clock_ms: u64,
     /// Таймаут ретрансмита, мс.
@@ -212,12 +216,13 @@ pub struct Daemon {
     pub max_retx: u8,
     /// Пакеты, брошенные после исчерпания ретрансмиссий.
     pub loss_dropped: u64,
-    /// Входящие HTTP-запросы моста (серверная сторона).
-    http_req_in: std::collections::VecDeque<(u64, Vec<u8>)>,
-    /// Входящие HTTP-ответы моста (клиентская сторона).
-    http_resp_in: std::collections::VecDeque<(u64, Vec<u8>)>,
-    /// Частично собранные HTTP-сообщения (чанки): (kind, id) → (total, части).
-    http_partial: std::collections::HashMap<(u8, u64), (usize, std::collections::HashMap<u16, Vec<u8>>)>,
+    /// Входящие HTTP-запросы моста (серверная сторона): (пир, id, данные).
+    http_req_in: std::collections::VecDeque<(NodeId, u64, Vec<u8>)>,
+    /// Входящие HTTP-ответы моста (клиентская сторона): (пир, id, данные).
+    http_resp_in: std::collections::VecDeque<(NodeId, u64, Vec<u8>)>,
+    /// Частично собранные HTTP-чанки: (пир, kind, id) → (total, части).
+    http_partial:
+        std::collections::HashMap<(NodeId, u8, u64), (usize, std::collections::HashMap<u16, Vec<u8>>)>,
 }
 
 impl Daemon {
@@ -233,10 +238,10 @@ impl Daemon {
             node,
             carrier,
             caps_in,
-            replay_in: ReplayGuard::new(),
+            replay_in: HashMap::new(),
             credits: CreditLedger::new(),
-            tunnel: None,
-            session_peer: None,
+            tunnels: HashMap::new(),
+            sessions: HashMap::new(),
             now_ms: 0,
             unacked: std::collections::VecDeque::new(),
             ack_pending: Vec::new(),
@@ -261,11 +266,11 @@ impl Daemon {
 
     /// Запомнить пир сессии (после хэндшейка/получения CAP).
     pub fn peer_session(&mut self, peer_id: NodeId, addr: SocketAddr) {
-        self.session_peer = Some((peer_id, addr));
+        self.sessions.insert(peer_id, addr);
     }
 
     pub fn tunnel_ready(&self) -> bool {
-        self.tunnel.is_some()
+        !self.tunnels.is_empty()
     }
 
     /// Баланс кредитов «я → пир».
@@ -273,12 +278,12 @@ impl Daemon {
         self.credits.balance(self.node.id, peer)
     }
 
-    /// Число неподтверждённых пакетов.
+    /// Число неподтверждённых пакетов (по всем пирам).
     pub fn unacked_len(&self) -> usize {
         self.unacked.len()
     }
 
-    /// Настройка/обновление исходящего туннеля. Повторная установка для того же
+    /// Настройка/обновление исходящего туннеля к пиру. Повторная установка для того же
     /// пира обновляет право/адрес, но НЕ сбрасывает seq (иначе приёмник увидит replay).
     pub fn establish_out(
         &mut self,
@@ -288,36 +293,36 @@ impl Daemon {
         credits: u64,
     ) {
         self.credits.grant(self.node.id, peer_id, credits);
-        match self.tunnel.as_mut() {
-            Some(t) if t.peer_id == peer_id => {
+        match self.tunnels.get_mut(&peer_id) {
+            Some(t) => {
                 t.peer_addr = peer_addr;
                 t.cap_out = cap_out;
             }
-            _ => {
-                self.tunnel = Some(Tunnel { peer_id, peer_addr, cap_out, seq: 0 });
+            None => {
+                self.tunnels.insert(peer_id, Tunnel { peer_id, peer_addr, cap_out, seq: 0 });
             }
         }
     }
 
     /// Отправить пиру свою Capability по защищённому каналу.
-    pub fn send_my_cap(&mut self) -> Result<(), DaemonErr> {
-        let Some((pid, addr)) = self.session_peer else {
+    pub fn send_my_cap(&mut self, peer_id: NodeId) -> Result<(), DaemonErr> {
+        let Some(addr) = self.sessions.get(&peer_id).copied() else {
             return Err(DaemonErr::NoTunnel);
         };
         let cap = self.issue_tunnel_cap()?;
         let mut m = Vec::with_capacity(1 + CAP_WIRE_LEN);
         m.push(MSG_CAP);
         m.extend_from_slice(&encode_cap(&cap));
-        let pkt = self.node.send_secured(pid, &m)?;
+        let pkt = self.node.send_secured(peer_id, &m)?;
         self.carrier
             .send_to(&pkt, addr)
             .map_err(|e| DaemonErr::Io(e.to_string()))?;
         Ok(())
     }
 
-    /// Отправка капсулы в туннель (единый путь: права, кредиты, ретрансмиты).
-    fn send_capsule(&mut self, schema: u32, payload: Vec<u8>) -> Result<(), DaemonErr> {
-        let Some(t) = self.tunnel.as_mut() else {
+    /// Отправка капсулы пиру (единый путь: права, кредиты, ретрансмиты).
+    fn send_capsule(&mut self, peer_id: NodeId, schema: u32, payload: Vec<u8>) -> Result<(), DaemonErr> {
+        let Some(t) = self.tunnels.get_mut(&peer_id) else {
             return Err(DaemonErr::NoTunnel);
         };
         t.seq += 1;
@@ -331,16 +336,17 @@ impl Daemon {
         let inner = encode(&capsule);
         // конверт L2: 24 байта заголовка + тег + inner + 16 байт poly-тега
         let cost = (24 + 1 + inner.len() + 16) as u64;
-        self.credits.consume(self.node.id, t.peer_id, cost)?;
+        self.credits.consume(self.node.id, peer_id, cost)?;
         let mut msg = Vec::with_capacity(1 + inner.len());
         msg.push(MSG_DATA);
         msg.extend_from_slice(&inner);
-        let pkt = self.node.send_secured(t.peer_id, &msg)?;
+        let pkt = self.node.send_secured(peer_id, &msg)?;
         let peer_addr = t.peer_addr;
         self.carrier
             .send_to(&pkt, peer_addr)
             .map_err(|e| DaemonErr::Io(e.to_string()))?;
         self.unacked.push_back(Unacked {
+            peer_id,
             seq: t.seq,
             sent_at: self.clock_ms,
             tries: 0,
@@ -351,17 +357,22 @@ impl Daemon {
         Ok(())
     }
 
-    /// Отправка одного IP-пакета в туннель.
+    /// Отправка одного IP-пакета в туннель. TUN-режим точка-точка:
+    /// ровно один настроенный пир; мультипирная маршрутизация TUN — M5.
     pub fn push_ip(&mut self, ip: &[u8]) -> Result<(), DaemonErr> {
         if ip.len() < IP_MIN_LEN {
             return Err(DaemonErr::Capsule(CapsuleErr::BadPayload));
         }
-        self.send_capsule(SCHEMA_TUN_PKT, ip.to_vec())
+        let peer_id = match self.tunnels.len() {
+            1 => *self.tunnels.keys().next().unwrap(),
+            _ => return Err(DaemonErr::NoTunnel),
+        };
+        self.send_capsule(peer_id, SCHEMA_TUN_PKT, ip.to_vec())
     }
 
-    /// HTTP-мост: запрос или ответ через туннель (тот же путь прав/кредитов/ретрансмиссий).
+    /// HTTP-мост: запрос или ответ конкретному пиру (тот же путь прав/кредитов/ретрансмиссий).
     /// Данные > 60 КБ режутся на чанки: [kind][req_id][chunk_idx u16][total u16][байты].
-    pub fn send_http(&mut self, kind: u8, req_id: u64, data: &[u8]) -> Result<(), DaemonErr> {
+    pub fn send_http(&mut self, peer_id: NodeId, kind: u8, req_id: u64, data: &[u8]) -> Result<(), DaemonErr> {
         let total = data.len().div_ceil(HTTP_CHUNK).max(1) as u16;
         for (i, chunk) in data.chunks(HTTP_CHUNK).enumerate() {
             let mut payload = Vec::with_capacity(HTTP_MIN_LEN + chunk.len());
@@ -370,19 +381,22 @@ impl Daemon {
             payload.extend_from_slice(&(i as u16).to_be_bytes());
             payload.extend_from_slice(&total.to_be_bytes());
             payload.extend_from_slice(chunk);
-            self.send_capsule(SCHEMA_HTTP, payload)?;
+            self.send_capsule(peer_id, SCHEMA_HTTP, payload)?;
         }
         Ok(())
     }
 
-    /// Серверная сторона моста: забрать входящий HTTP-запрос.
-    pub fn take_http_req(&mut self) -> Option<(u64, Vec<u8>)> {
+    /// Серверная сторона моста: забрать входящий HTTP-запрос (пир, id, данные).
+    pub fn take_http_req(&mut self) -> Option<(NodeId, u64, Vec<u8>)> {
         self.http_req_in.pop_front()
     }
 
-    /// Клиентская сторона моста: забрать входящий HTTP-ответ.
-    pub fn take_http_resp(&mut self) -> Option<(u64, Vec<u8>)> {
-        self.http_resp_in.pop_front()
+    /// Клиентская сторона моста: забрать ответ конкретного пира по id
+    /// (чужие ответы остаются в очереди — многопользовательский мост).
+    pub fn take_http_resp_for(&mut self, peer: NodeId, id: u64) -> Option<Vec<u8>> {
+        let pos = self.http_resp_in.iter().position(|(p, i, _)| *p == peer && *i == id)?;
+        let (_, _, data) = self.http_resp_in.remove(pos).unwrap();
+        Some(data)
     }
 
     /// Прогон часов и служебной работы: ретрансмиты + пакетный ACK.
@@ -415,21 +429,24 @@ impl Daemon {
         self.unacked.extend(resend);
         self.unacked.extend(keep);
 
-        // пакетный ACK по всем обработанным seq
-        if !self.ack_pending.is_empty() {
-            if let Some((pid, addr)) = self.session_peer {
-                let mut body = Vec::with_capacity(2 + self.ack_pending.len() * 8);
-                body.push(MSG_ACK);
-                body.push(self.ack_pending.len().min(255) as u8);
-                for s in self.ack_pending.iter().take(255) {
-                    body.extend_from_slice(&s.to_be_bytes());
-                }
-                let pkt = self.node.send_secured(pid, &body)?;
-                self.carrier
-                    .send_to(&pkt, addr)
-                    .map_err(|e| DaemonErr::Io(e.to_string()))?;
-                self.ack_pending.clear();
+        // пакетный ACK по пирам: seq уникальны в рамках пары, поэтому по одному ACK
+        // на каждого пира (batched, до 255 seq в каждом)
+        let mut acked: HashMap<NodeId, Vec<u64>> = HashMap::new();
+        for (pid, seq) in self.ack_pending.drain(..) {
+            acked.entry(pid).or_default().push(seq);
+        }
+        for (pid, seqs) in acked {
+            let Some(&addr) = self.sessions.get(&pid) else { continue };
+            let mut body = Vec::with_capacity(2 + seqs.len() * 8);
+            body.push(MSG_ACK);
+            body.push(seqs.len().min(255) as u8);
+            for s in seqs.iter().take(255) {
+                body.extend_from_slice(&s.to_be_bytes());
             }
+            let pkt = self.node.send_secured(pid, &body)?;
+            self.carrier
+                .send_to(&pkt, addr)
+                .map_err(|e| DaemonErr::Io(e.to_string()))?;
         }
         Ok(retx)
     }
@@ -452,7 +469,8 @@ impl Daemon {
                 self.pin_or_tofu(catalog, pid, ed, x, allow_tofu)?;
                 let (pid, reply) =
                     nosi_l2_mesh::handshake2::on_hello2(&mut self.node, my, catalog, pkt)?;
-                self.session_peer = Some((pid, from));
+                self.register_peer_owner(catalog, pid);
+                self.sessions.insert(pid, from);
                 return Ok(Handle::Hello { reply, peer: pid });
             }
             if &pkt[0..2] == b"A2" {
@@ -460,7 +478,8 @@ impl Daemon {
                 let pid = nosi_l2_mesh::id_from_ed(&ed);
                 self.pin_or_tofu(catalog, pid, ed, x, allow_tofu)?;
                 nosi_l2_mesh::handshake2::on_accept2(&mut self.node, my, catalog, pid, pkt)?;
-                self.session_peer = Some((pid, from));
+                self.register_peer_owner(catalog, pid);
+                self.sessions.insert(pid, from);
                 return Ok(Handle::Accept { peer: pid });
             }
         }
@@ -472,13 +491,15 @@ impl Daemon {
         match inner[0] {
             MSG_CAP => {
                 let cap = decode_cap(&inner[1..])?;
+                self.register_peer_owner(catalog, src);
                 self.establish_out(src, from, cap, DEFAULT_GRANT);
-                self.session_peer = Some((src, from));
+                self.sessions.insert(src, from);
                 Ok(Handle::CapReceived { peer: src })
             }
             MSG_DATA => {
                 let capl = parse(&inner[1..])?;
-                self.replay_in.check(capl.seq)?;
+                // replay-защита per-peer: seq монотонны в рамках пары пиров
+                self.replay_in.entry(src).or_insert_with(ReplayGuard::new).check(capl.seq)?;
                 self.caps_in.validate_and_spend(&capl.cap, self.now_ms)?;
                 match capl.schema_id {
                     SCHEMA_TUN_PKT => tun.write_in(&capl.payload),
@@ -491,28 +512,28 @@ impl Daemon {
                         let data = capl.payload[13..].to_vec();
                         let slot = self
                             .http_partial
-                            .entry((kind, id))
+                            .entry((src, kind, id))
                             .or_insert((total, std::collections::HashMap::new()));
                         if total != slot.0 {
                             return Err(DaemonErr::BadMsg); // разные total у одного id
                         }
                         slot.1.insert(idx as u16, data);
                         if slot.1.len() == total {
-                            let (_, parts) = self.http_partial.remove(&(kind, id)).unwrap();
+                            let (_, parts) = self.http_partial.remove(&(src, kind, id)).unwrap();
                             let mut full = Vec::new();
                             for i in 0..total as u16 {
                                 full.extend_from_slice(parts.get(&i).ok_or(DaemonErr::BadMsg)?);
                             }
                             match kind {
-                                HTTP_REQ => self.http_req_in.push_back((id, full)),
-                                HTTP_RESP => self.http_resp_in.push_back((id, full)),
+                                HTTP_REQ => self.http_req_in.push_back((src, id, full)),
+                                HTTP_RESP => self.http_resp_in.push_back((src, id, full)),
                                 _ => return Err(DaemonErr::BadMsg),
                             }
                         }
                     }
                     _ => return Err(DaemonErr::Capsule(CapsuleErr::UnknownSchema)),
                 }
-                self.ack_pending.push(capl.seq);
+                self.ack_pending.push((src, capl.seq));
                 Ok(Handle::Data)
             }
             MSG_ACK => {
@@ -523,7 +544,10 @@ impl Daemon {
                 for i in 0..n {
                     let seq =
                         u64::from_be_bytes(inner[2 + i * 8..2 + (i + 1) * 8].try_into().unwrap());
-                    if let Some(pos) = self.unacked.iter().position(|u| u.seq == seq) {
+                    // seq уникальны в рамках пары пиров: снимаем пакет именно этого пира
+                    if let Some(pos) =
+                        self.unacked.iter().position(|u| u.seq == seq && u.peer_id == src)
+                    {
                         let u = self.unacked.remove(pos).unwrap();
                         // ACK = возврат кредитов канала (получатель подтвердил приём)
                         self.credits.refund(self.node.id, src, u.cost);
@@ -532,6 +556,18 @@ impl Daemon {
                 Ok(Handle::Ack)
             }
             _ => Err(DaemonErr::BadMsg),
+        }
+    }
+
+    /// Пир может выдавать права на собственный ресурс: регистрируем владельца
+    /// (id пир-ресурса вычисляется одинаково у обеих сторон).
+    fn register_peer_owner(
+        &mut self,
+        catalog: &nosi_l2_mesh::RealCatalog,
+        pid: NodeId,
+    ) {
+        if let Some(p) = catalog.get(&pid) {
+            self.caps_in.set_owner(resource_of(pid), p.ed_pub);
         }
     }
 
@@ -570,17 +606,18 @@ impl Daemon {
 pub const PUMP_BATCH: usize = 64;
 
 /// Сервер HTTP: запросы из туннеля → файлы каталога → ответы (санитизация путей внутри).
+/// Ответ уходит именно запросившему пиру — сервер обслуживает несколько клиентов.
 pub fn spawn_server(daemon: Arc<Mutex<Daemon>>, root: std::path::PathBuf) {
     std::thread::spawn(move || loop {
         let job = daemon.lock().unwrap().take_http_req();
-        if let Some((id, req)) = job {
+        if let Some((peer, id, req)) = job {
             let path = parse_request_path(&req).unwrap_or_default();
             let (status, body) = match serve_file(&root, &path) {
                 Some(b) => ("200 OK", b),
                 None => ("404 Not Found", b"not found".to_vec()),
             };
             let resp = http_response(status, &body);
-            if let Err(e) = daemon.lock().unwrap().send_http(HTTP_RESP, id, &resp) {
+            if let Err(e) = daemon.lock().unwrap().send_http(peer, HTTP_RESP, id, &resp) {
                 eprintln!("serve: {e}");
             }
         } else {
@@ -591,7 +628,8 @@ pub fn spawn_server(daemon: Arc<Mutex<Daemon>>, root: std::path::PathBuf) {
 
 /// Мост HTTP: локальный TCP (только localhost!) → туннель → сервер.
 /// Один запрос за раз на соединение (GET MVP); req_id связывает запрос и ответ.
-pub fn spawn_bridge(daemon: Arc<Mutex<Daemon>>, addr: &str) -> std::io::Result<SocketAddr> {
+/// Ответы ждутся строго от пира `peer` — чужие не крадутся.
+pub fn spawn_bridge(daemon: Arc<Mutex<Daemon>>, addr: &str, peer: NodeId) -> std::io::Result<SocketAddr> {
     let listener = std::net::TcpListener::bind(addr)?;
     let local = listener.local_addr()?;
     println!("http-мост: слушаю {local} (только localhost!)");
@@ -619,7 +657,7 @@ pub fn spawn_bridge(daemon: Arc<Mutex<Daemon>>, addr: &str) -> std::io::Result<S
                         Err(_) => break,
                     }
                 }
-                if let Err(e) = d.lock().unwrap().send_http(HTTP_REQ, id, &buf) {
+                if let Err(e) = d.lock().unwrap().send_http(peer, HTTP_REQ, id, &buf) {
                     eprintln!("bridge: {e}");
                     return;
                 }
@@ -630,13 +668,11 @@ pub fn spawn_bridge(daemon: Arc<Mutex<Daemon>>, addr: &str) -> std::io::Result<S
                         return;
                     }
                     let mut d = d.lock().unwrap();
-                    if let Some((rid, resp)) = d.take_http_resp() {
-                        if rid == id {
-                            use std::io::Write;
-                            let _ = conn.write_all(&resp);
-                            let _ = conn.flush();
-                            return;
-                        }
+                    if let Some(resp) = d.take_http_resp_for(peer, id) {
+                        use std::io::Write;
+                        let _ = conn.write_all(&resp);
+                        let _ = conn.flush();
+                        return;
                     }
                     drop(d);
                     std::thread::sleep(std::time::Duration::from_millis(2));
@@ -758,7 +794,7 @@ mod tests {
         assert_eq!(tun_b.delivered[0], ip_pkt(0xAA));
 
         // CAP-обмен: A → B свою Capability, B устанавливает туннель
-        da.send_my_cap().unwrap();
+        da.send_my_cap(db.node.id).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         service(&mut db, &mut tun_b, &mut cat_b, &ib(), deadline);
         assert!(db.tunnel_ready());
@@ -875,7 +911,7 @@ mod tests {
 
         // клиент шлёт GET /site.html
         let req = http_get_request("/site.html");
-        da.send_http(HTTP_REQ, 42, &req).unwrap();
+        da.send_http(db.node.id, HTTP_REQ, 42, &req).unwrap();
 
         // сервер получает запрос
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -886,7 +922,8 @@ mod tests {
             } else {
                 std::thread::sleep(Duration::from_millis(2));
             }
-            if let Some((id, r)) = db.take_http_req() {
+            if let Some((peer, id, r)) = db.take_http_req() {
+                assert_eq!(peer, da.node.id);
                 assert_eq!(id, 42);
                 assert_eq!(parse_request_path(&r).as_deref(), Some("/site.html"));
                 got_req = Some(());
@@ -896,7 +933,7 @@ mod tests {
 
         // сервер отвечает
         let resp = http_response("200 OK", b"<h1>N-OSI site</h1>");
-        db.send_http(HTTP_RESP, 42, &resp).unwrap();
+        db.send_http(da.node.id, HTTP_RESP, 42, &resp).unwrap();
 
         // клиент получает ответ ровно для своего req_id
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -907,8 +944,7 @@ mod tests {
             } else {
                 std::thread::sleep(Duration::from_millis(2));
             }
-            if let Some((id, r)) = da.take_http_resp() {
-                assert_eq!(id, 42);
+            if let Some(r) = da.take_http_resp_for(db.node.id, 42) {
                 got_resp = Some(r);
             }
         }
@@ -954,6 +990,7 @@ mod tests {
         let mut cat_b = RealCatalog::new();
         cat_b.register(ia().ed_pub_bytes(), ia().x_pub.to_bytes(), "a");
 
+        let server_id = db.node.id;
         let da = Arc::new(Mutex::new(da));
         let db = Arc::new(Mutex::new(db));
 
@@ -978,7 +1015,7 @@ mod tests {
         }
 
         spawn_server(db.clone(), tmp.clone());
-        let baddr = spawn_bridge(da.clone(), "127.0.0.1:0").unwrap();
+        let baddr = spawn_bridge(da.clone(), "127.0.0.1:0", server_id).unwrap();
 
         // браузерный путь: реальный curl → мост → туннель → сервер → мост → curl
         let out = std::process::Command::new("curl")
@@ -1114,7 +1151,7 @@ mod tests {
         // ответ 200 КБ (больше лимита payload капсулы)
         let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
         let resp = http_response("200 OK", &body);
-        db.send_http(HTTP_RESP, 7, &resp).unwrap();
+        db.send_http(da.node.id, HTTP_RESP, 7, &resp).unwrap();
 
         // клиент собирает все чанки в исходный ответ
         let deadline = Instant::now() + Duration::from_secs(8);
@@ -1125,12 +1162,93 @@ mod tests {
             } else {
                 std::thread::sleep(Duration::from_millis(2));
             }
-            if let Some((id, r)) = da.take_http_resp() {
-                assert_eq!(id, 7);
+            if let Some(r) = da.take_http_resp_for(db.node.id, 7) {
                 got = Some(r);
             }
         }
         assert_eq!(got.unwrap(), resp);
+    }
+
+    /// Многопользовательский мост: сервер A обслуживает двух клиентов B и C
+    /// одновременно; req_id живут в пространстве каждого пира (оба шлют id=1),
+    /// ответы уходят строго запросившему — перекрёстной кражи нет.
+    #[test]
+    fn multi_peer_two_clients_served_independently() {
+        fn ic() -> nosi_l2_mesh::Identity {
+            nosi_l2_mesh::Identity::from_seed([3u8; 32])
+        }
+        let db = Daemon::new(MeshNode::from_identity(ib()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap())); // сервер
+        let da = Daemon::new(MeshNode::from_identity(ia()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap())); // клиент B
+        let dc = Daemon::new(MeshNode::from_identity(ic()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap())); // клиент C
+        let addr_a = db.carrier.local_addr().unwrap();
+        let addr_b = da.carrier.local_addr().unwrap();
+        let addr_c = dc.carrier.local_addr().unwrap();
+
+        let (mut da, mut db) = handshake_pair(da, db); // B ↔ A
+        let (mut dc, mut db) = handshake_pair(dc, db); // C ↔ A
+
+        da.establish_out(db.node.id, addr_a, db.issue_tunnel_cap().unwrap(), 1_000_000);
+        dc.establish_out(db.node.id, addr_a, db.issue_tunnel_cap().unwrap(), 1_000_000);
+        db.establish_out(da.node.id, addr_b, da.issue_tunnel_cap().unwrap(), 1_000_000);
+        db.establish_out(dc.node.id, addr_c, dc.issue_tunnel_cap().unwrap(), 1_000_000);
+        db.peer_session(da.node.id, addr_b);
+        db.peer_session(dc.node.id, addr_c);
+
+        let mut cat_a = RealCatalog::new(); // каталог B: A
+        cat_a.register(ib().ed_pub_bytes(), ib().x_pub.to_bytes(), "a");
+        let mut cat_c = RealCatalog::new(); // каталог C: A
+        cat_c.register(ib().ed_pub_bytes(), ib().x_pub.to_bytes(), "a");
+        let mut cat_s = RealCatalog::new(); // каталог сервера: B и C
+        cat_s.register(ia().ed_pub_bytes(), ia().x_pub.to_bytes(), "b");
+        cat_s.register(ic().ed_pub_bytes(), ic().x_pub.to_bytes(), "c");
+        let mut tun_dummy = FakeTun::new();
+
+        // оба клиента шлют GET с ОДИНАКОВЫМ req_id=1 — пространства id у пиров независимы
+        da.send_http(db.node.id, HTTP_REQ, 1, &http_get_request("/for-b.html")).unwrap();
+        dc.send_http(db.node.id, HTTP_REQ, 1, &http_get_request("/for-c.html")).unwrap();
+
+        // сервер обрабатывает запросы и отвечает каждому пиру на его путь
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut got_b, mut got_c) = (None, None);
+        while Instant::now() < deadline && (got_b.is_none() || got_c.is_none()) {
+            // сервер: дренаж входа от обоих клиентов + ответы
+            loop {
+                let Some((pkt, from)) = db.carrier.try_recv() else { break };
+                let _ = db.handle_datagram(&pkt, from, &mut tun_dummy, &mut cat_s, &ib(), false);
+            }
+            while let Some((peer, id, req)) = db.take_http_req() {
+                let path = parse_request_path(&req).unwrap_or_default();
+                assert_eq!(id, 1); // оба запроса id=1 — раздельные пространства
+                let body = format!("content of {path}");
+                db.send_http(peer, HTTP_RESP, id, &http_response("200 OK", body.as_bytes())).unwrap();
+            }
+            // клиент B: приём своего ответа
+            if got_b.is_none() {
+                loop {
+                    let Some((pkt, from)) = da.carrier.try_recv() else { break };
+                    let _ = da.handle_datagram(&pkt, from, &mut tun_dummy, &mut cat_a, &ia(), false);
+                }
+                got_b = da.take_http_resp_for(db.node.id, 1);
+            }
+            // клиент C: приём своего ответа
+            if got_c.is_none() {
+                loop {
+                    let Some((pkt, from)) = dc.carrier.try_recv() else { break };
+                    let _ = dc.handle_datagram(&pkt, from, &mut tun_dummy, &mut cat_c, &ic(), false);
+                }
+                got_c = dc.take_http_resp_for(db.node.id, 1);
+            }
+            if got_b.is_none() || got_c.is_none() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let expected_b = http_response("200 OK", b"content of /for-b.html");
+        assert_eq!(got_b.unwrap(), expected_b);
+        let got_c = got_c.unwrap();
+        assert!(
+            got_c.ends_with(b"content of /for-c.html"),
+            "клиент C получил чужой/пустой ответ: {got_c:?}"
+        );
     }
 
     /// Повторная установка туннеля для того же пира не сбрасывает seq (иначе приём
@@ -1187,7 +1305,7 @@ mod tests {
         assert!(!db.tunnel_ready());
 
         // валидный CAP: B устанавливает туннель
-        da.send_my_cap().unwrap();
+        da.send_my_cap(db.node.id).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut saw_cap = false;
         while Instant::now() < deadline && !saw_cap {

@@ -33,6 +33,8 @@ fn main() {
     let id_b = book_a.register(ib.ed_pub_bytes(), ib.x_pub.to_bytes(), "node-b");
     let mut book_b = RealCatalog::new();
     let id_a = book_b.register(ia.ed_pub_bytes(), ia.x_pub.to_bytes(), "node-a");
+    // мой id (id_b вычислился при регистрации в book_a)
+    let my_id = da.node.id;
     let (_, accept) =
         handshake2::on_hello2(&mut db.node, &ib, &book_b, &handshake2::hello2(&ia)).unwrap();
     handshake2::on_accept2(&mut da.node, &ia, &book_a, id_b, &accept).unwrap();
@@ -71,7 +73,7 @@ fn main() {
     }
 
     spawn_server(db.clone(), site);
-    let bridge = spawn_bridge(da.clone(), "127.0.0.1:8088").unwrap();
+    let bridge = spawn_bridge(da.clone(), "127.0.0.1:8088", id_b).unwrap();
     println!("готово: http://{bridge}/  (Ctrl+C — выход)");
 
     loop {
