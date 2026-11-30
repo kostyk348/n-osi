@@ -152,6 +152,7 @@ mod packet {
     pub struct PacketEthCarrier {
         fd: RawFd,
         mac: EthAddr,
+        ifindex: i32,
         buf: Vec<u8>,
     }
 
@@ -194,7 +195,7 @@ mod packet {
                     libc::close(fd);
                     return Err(e);
                 }
-                Ok(Self { fd, mac, buf: vec![0u8; 1518] })
+                Ok(Self { fd, mac, ifindex, buf: vec![0u8; 1518] })
             }
         }
     }
@@ -245,6 +246,7 @@ mod packet {
                 let mut sa: libc::sockaddr_ll = std::mem::zeroed();
                 sa.sll_family = libc::AF_PACKET as u16;
                 sa.sll_protocol = (ETHERTYPE_NOSI).to_be();
+                sa.sll_ifindex = self.ifindex; // без индекса ядро не знает исходящий девайс
                 sa.sll_halen = 6;
                 sa.sll_addr[..6].copy_from_slice(&dst);
                 let n = libc::sendto(
