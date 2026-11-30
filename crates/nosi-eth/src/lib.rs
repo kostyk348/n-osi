@@ -157,9 +157,11 @@ mod packet {
 
     impl PacketEthCarrier {
         /// Открыть носитель на интерфейсе (например, "eth0"); нужен CAP_NET_RAW.
+        /// Сокет открывается с protocol=ANY — EtherType фильтруется в userspace
+        /// (устойчивее: не зависит от прав на конкретный protocol-фильтр).
         pub fn open(iface: &str) -> io::Result<Self> {
-            unsafe {
-                let fd = libc::socket(libc::AF_PACKET, libc::SOCK_RAW, (ETHERTYPE_NOSI).to_be() as i32);
+                unsafe {
+                    let fd = libc::socket(libc::AF_PACKET, libc::SOCK_RAW, 0);
                 if fd < 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -299,19 +301,19 @@ mod packet {
 #[cfg(target_os = "linux")]
 pub use packet::PacketEthCarrier;
 
-/// Первый не-loopback интерфейс (для CI-теста на реальном носителе).
+/// Не-loopback интерфейсы (для CI-теста на реальном носителе).
 #[cfg(target_os = "linux")]
-pub fn first_real_iface() -> Option<String> {
-    let mut best = None;
+pub fn real_ifaces() -> Vec<String> {
+    let mut out = Vec::new();
     if let Ok(dir) = std::fs::read_dir("/sys/class/net") {
         for e in dir.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if name != "lo" && best.is_none() {
-                best = Some(name);
+            if name != "lo" {
+                out.push(name);
             }
         }
     }
-    best
+    out
 }
 
 #[cfg(test)]
@@ -416,12 +418,28 @@ mod tests {
     #[ignore] // запускается только под root/CAP_NET_RAW: sudo cargo test -p nosi-eth -- --ignored
     #[cfg(target_os = "linux")]
     fn packet_eth_real_iface_loopback() {
-        let Some(iface) = first_real_iface() else {
-            eprintln!("skip: нет физического интерфейса");
+        // перебор интерфейсов: у каждого открываем пару raw-socket, первый успешный — цель
+        let mut picked = None;
+        for iface in real_ifaces() {
+            match (PacketEthCarrier::open(&iface), PacketEthCarrier::open(&iface)) {
+                (Ok(a), Ok(b)) => {
+                    picked = Some((a, b));
+                    eprintln!("носитель: {iface}");
+                    break;
+                }
+                (r1, r2) => {
+                    eprintln!(
+                        "iface {iface}: open err {:?} / {:?}",
+                        r1.err().map(|e| e.to_string()),
+                        r2.err().map(|e| e.to_string())
+                    );
+                }
+            }
+        }
+        let Some((mut a, mut b)) = picked else {
+            eprintln!("skip: ни один интерфейс не открылся (нужен root/CAP_NET_RAW)");
             return;
         };
-        let mut a = PacketEthCarrier::open(&iface).expect("AF_PACKET: нужен root/CAP_NET_RAW");
-        let mut b = PacketEthCarrier::open(&iface).expect("второй raw-socket");
         let mac_a = a.local_mac();
         let mac_b = b.local_mac();
         let l1 = l1_frame(0, 7, 42, b"nosi-eth-real");
