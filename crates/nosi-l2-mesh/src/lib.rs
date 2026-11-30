@@ -12,6 +12,10 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use chacha20poly1305::aead::{Aead as ChaChaAead, KeyInit, Payload};
+use ed25519_dalek::{Signer, Verifier};
+use sha2::{Digest, Sha256};
+
 pub type NodeId = [u8; 8];
 pub type Key = [u8; 32];
 
@@ -20,6 +24,7 @@ pub enum MeshErr {
     Malformed,
     AuthFail,
     NoCredit,
+    NoSession,
 }
 
 impl fmt::Display for MeshErr {
@@ -28,6 +33,7 @@ impl fmt::Display for MeshErr {
             MeshErr::Malformed => "битый конверт L2",
             MeshErr::AuthFail => "AEAD-проверка не прошла (подмена/чужой ключ)",
             MeshErr::NoCredit => "исчерпаны байтовые кредиты",
+            MeshErr::NoSession => "сессия с пиром не установлена (нет хэндшейка)",
         };
         f.write_str(s)
     }
@@ -139,16 +145,41 @@ impl CreditLedger {
 
 pub struct MeshNode {
     pub id: NodeId,
-    pub key: Key,
+    /// демо-симметричный ключ (путь DemoAead, тесты); в реальном режиме не используется
+    key: Key,
+    pub identity: Option<Identity>,
+    /// ключи сессий по направлениям: (fwd = от меньшего id к большему, back)
+    sessions: HashMap<NodeId, ([u8; 32], [u8; 32])>,
+    next_nonce: std::cell::Cell<u64>,
     pub aead: Box<dyn Aead>,
 }
 
 impl MeshNode {
+    /// Демо-режим (симметричный «публичный» ключ) — для скелетных тестов.
     pub fn new(key: Key) -> Self {
-        Self { id: derive_id(&key), key, aead: Box::new(DemoAead) }
+        Self {
+            id: derive_id(&key),
+            key,
+            identity: None,
+            sessions: HashMap::new(),
+            next_nonce: std::cell::Cell::new(0),
+            aead: Box::new(DemoAead),
+        }
     }
 
-    /// Конверт `src|dst|nonce|ct||tag`. AAD = адреса обоих концов.
+    /// Реальный режим: Ed25519-идентичность + ChaCha20-Poly1305.
+    pub fn from_identity(identity: Identity) -> Self {
+        Self {
+            id: identity.id(),
+            key: [0u8; 32],
+            identity: Some(identity),
+            sessions: HashMap::new(),
+            next_nonce: std::cell::Cell::new(0),
+            aead: Box::new(ChaChaPoly),
+        }
+    }
+
+    /// Конверт `src|dst|nonce|ct||tag`. AAD = адреса обоих концов (демо-путь).
     pub fn send(&self, dst_id: NodeId, dst_key: &Key, nonce: u64, inner: &[u8]) -> Vec<u8> {
         let mut aad = Vec::with_capacity(16);
         aad.extend_from_slice(&self.id);
@@ -162,7 +193,7 @@ impl MeshNode {
         pkt
     }
 
-    /// Приём: проверяет конверт и открывает inner. Возвращает (src_id, inner).
+    /// Приём (демо-путь): проверяет конверт и открывает inner.
     pub fn receive(&self, pkt: &[u8]) -> Result<(NodeId, Vec<u8>), MeshErr> {
         if pkt.len() < 24 + 8 {
             return Err(MeshErr::Malformed);
@@ -177,6 +208,56 @@ impl MeshNode {
         aad.extend_from_slice(&src);
         aad.extend_from_slice(&dst);
         let inner = self.aead.open(&self.key, nonce, &aad, &pkt[24..])?;
+        Ok((src, inner))
+    }
+
+    /// Ключ для отправки от меня пиру: fwd — если я меньший id (направление lo→hi).
+    fn session_key_for(&self, peer: NodeId) -> Result<Key, MeshErr> {
+        let &(fwd, back) = self.sessions.get(&peer).ok_or(MeshErr::NoSession)?;
+        Ok(if self.id < peer { fwd } else { back })
+    }
+
+    /// Ключ приёма от пира: fwd — если пир меньший id (его направление lo→hi).
+    fn session_key_from(&self, src: NodeId) -> Result<Key, MeshErr> {
+        let &(fwd, back) = self.sessions.get(&src).ok_or(MeshErr::NoSession)?;
+        Ok(if src < self.id { fwd } else { back })
+    }
+
+    /// Реальный путь: отправка по сессионному ключу (счётчик nonce внутренний).
+    /// Кредиты проверяет вызывающий код — слой остаётся чистым.
+    pub fn send_secured(&mut self, dst_id: NodeId, inner: &[u8]) -> Result<Vec<u8>, MeshErr> {
+        let key = self.session_key_for(dst_id)?;
+        let n = self.next_nonce.get();
+        self.next_nonce.set(n.wrapping_add(1));
+        let mut aad = Vec::with_capacity(16);
+        aad.extend_from_slice(&self.id);
+        aad.extend_from_slice(&dst_id);
+        let ct = self.aead.seal(&key, n, &aad, inner);
+        let mut pkt = Vec::with_capacity(24 + ct.len());
+        pkt.extend_from_slice(&self.id);
+        pkt.extend_from_slice(&dst_id);
+        pkt.extend_from_slice(&n.to_be_bytes());
+        pkt.extend_from_slice(&ct);
+        Ok(pkt)
+    }
+
+    /// Реальный путь: приём по сессионному ключу src-пира.
+    pub fn receive_secured(&self, pkt: &[u8]) -> Result<(NodeId, Vec<u8>), MeshErr> {
+        if pkt.len() < 24 + 16 {
+            // конверт + 16-байтовый poly-тег
+            return Err(MeshErr::Malformed);
+        }
+        let src: NodeId = pkt[0..8].try_into().unwrap();
+        let dst: NodeId = pkt[8..16].try_into().unwrap();
+        if dst != self.id {
+            return Err(MeshErr::Malformed);
+        }
+        let key = self.session_key_from(src)?;
+        let nonce = u64::from_be_bytes(pkt[16..24].try_into().unwrap());
+        let mut aad = Vec::with_capacity(16);
+        aad.extend_from_slice(&src);
+        aad.extend_from_slice(&dst);
+        let inner = self.aead.open(&key, nonce, &aad, &pkt[24..])?;
         Ok((src, inner))
     }
 }
@@ -272,6 +353,7 @@ pub mod handshake {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum HandshakeErr {
         BadMessage,
+        BadSignature,
         UnknownPeer,
     }
 
@@ -279,6 +361,7 @@ pub mod handshake {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             let s = match self {
                 HandshakeErr::BadMessage => "битое сообщение хэндшейка",
+                HandshakeErr::BadSignature => "подпись хэндшейка не прошла",
                 HandshakeErr::UnknownPeer => "пир не в каталоге / id ≠ f(ключ)",
             };
             f.write_str(s)
@@ -407,6 +490,294 @@ pub mod handshake {
             assert_eq!(cat2.len(), 1);
             assert_eq!(cat2.get(&id).unwrap().1, "узел-в");
             let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+/// --- M2: реальная крипта ------------------------------------------------------
+
+pub use handshake::HandshakeErr;
+
+/// Идентичность узла: Ed25519 (подпись) + X25519 (обмен ключами).
+/// Адрес = sha256(ed_pub)[0..8] — спуфинг требует приватного ключа.
+#[derive(Clone)]
+pub struct Identity {
+    pub ed: ed25519_dalek::SigningKey,
+    pub x: x25519_dalek::StaticSecret,
+    pub x_pub: x25519_dalek::PublicKey,
+}
+
+impl Identity {
+    pub fn generate() -> Self {
+        let ed = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let x = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let x_pub = x25519_dalek::PublicKey::from(&x);
+        Self { ed, x, x_pub }
+    }
+
+    pub fn ed_pub_bytes(&self) -> [u8; 32] {
+        self.ed.verifying_key().to_bytes()
+    }
+
+    pub fn id(&self) -> NodeId {
+        id_from_ed(&self.ed_pub_bytes())
+    }
+}
+
+/// Адрес из Ed25519-публичного ключа (SHA-256, первые 8 байт).
+pub fn id_from_ed(ed_pub: &[u8; 32]) -> NodeId {
+    let h = Sha256::digest(ed_pub);
+    let mut id = [0u8; 8];
+    id.copy_from_slice(&h[0..8]);
+    id
+}
+
+/// Прод-AEAD: ChaCha20-Poly1305.
+pub struct ChaChaPoly;
+
+fn poly_nonce(n: u64) -> chacha20poly1305::Nonce {
+    let mut n12 = [0u8; 12];
+    n12[4..12].copy_from_slice(&n.to_be_bytes());
+    n12.into()
+}
+
+impl Aead for ChaChaPoly {
+    fn seal(&self, key: &Key, nonce: u64, aad: &[u8], pt: &[u8]) -> Vec<u8> {
+        let cipher = chacha20poly1305::ChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(key));
+        cipher
+            .encrypt(&poly_nonce(nonce), Payload { msg: pt, aad })
+            .expect("chacha seal: валидные ключ/nonce не падают")
+    }
+
+    fn open(&self, key: &Key, nonce: u64, aad: &[u8], ct: &[u8]) -> Result<Vec<u8>, MeshErr> {
+        let cipher = chacha20poly1305::ChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(key));
+        cipher
+            .decrypt(&poly_nonce(nonce), Payload { msg: ct, aad })
+            .map_err(|_| MeshErr::AuthFail)
+    }
+}
+
+/// Пир с закреплёнными ключами (pin): подмена ключа = UnknownPeer.
+pub struct RealPeer {
+    pub ed_pub: [u8; 32],
+    pub x_pub: [u8; 32],
+    pub name: String,
+}
+
+pub struct RealCatalog {
+    peers: HashMap<NodeId, RealPeer>,
+}
+
+impl RealCatalog {
+    pub fn new() -> Self {
+        Self { peers: HashMap::new() }
+    }
+
+    pub fn register(&mut self, ed_pub: [u8; 32], x_pub: [u8; 32], name: &str) -> NodeId {
+        let id = id_from_ed(&ed_pub);
+        self.peers.insert(id, RealPeer { ed_pub, x_pub, name: name.to_string() });
+        id
+    }
+
+    pub fn get(&self, id: &NodeId) -> Option<&RealPeer> {
+        self.peers.get(id)
+    }
+
+    /// Закрепление: заявленные в хэндшейке ключи обязаны совпасть с каталогом.
+    pub fn pin(&self, id: &NodeId, ed_pub: &[u8; 32], x_pub: &[u8; 32]) -> Result<(), HandshakeErr> {
+        match self.peers.get(id) {
+            Some(p) if p.ed_pub == *ed_pub && p.x_pub == *x_pub => Ok(()),
+            _ => Err(HandshakeErr::UnknownPeer),
+        }
+    }
+}
+
+const DOM_A: &[u8] = b"H2";
+const DOM_B: &[u8] = b"A2";
+pub const H2_LEN: usize = 2 + 32 + 32 + 64;
+
+/// Хэндшейк v2 (M2): подписанные HELLO/ACCEPT + X25519 → сессионные ключи.
+/// Сессия даёт два ключа по направлениям (fwd: от меньшего id к большему),
+/// чтобы у сторон никогда не совпал nonce под одним ключом.
+pub mod handshake2 {
+    use super::*;
+
+    fn h2_build(dom: &[u8], id: &Identity) -> Vec<u8> {
+        let ed_pub = id.ed_pub_bytes();
+        let x_pub = id.x_pub.to_bytes();
+        let mut msg = Vec::with_capacity(dom.len() + 64);
+        msg.extend_from_slice(dom);
+        msg.extend_from_slice(&ed_pub);
+        msg.extend_from_slice(&x_pub);
+        let sig = id.ed.sign(&msg).to_bytes();
+        msg.extend_from_slice(&sig);
+        msg
+    }
+
+    fn h2_parse_verify(dom: &[u8], buf: &[u8]) -> Result<([u8; 32], [u8; 32]), HandshakeErr> {
+        if buf.len() != H2_LEN || &buf[0..2] != dom {
+            return Err(HandshakeErr::BadMessage);
+        }
+        let ed_pub: [u8; 32] = buf[2..34].try_into().unwrap();
+        let x_pub: [u8; 32] = buf[34..66].try_into().unwrap();
+        let sig_bytes: [u8; 64] = buf[66..].try_into().unwrap();
+        let mut msg = Vec::with_capacity(66);
+        msg.extend_from_slice(dom);
+        msg.extend_from_slice(&ed_pub);
+        msg.extend_from_slice(&x_pub);
+        let vk = ed25519_dalek::VerifyingKey::from_bytes(&ed_pub).map_err(|_| HandshakeErr::BadMessage)?;
+        let sig = ed25519_dalek::Signature::from_bytes(&sig_bytes);
+        vk.verify(&msg, &sig).map_err(|_| HandshakeErr::BadSignature)?;
+        Ok((ed_pub, x_pub))
+    }
+
+    fn direction_keys(shared: &[u8; 32], a: NodeId, b: NodeId) -> ([u8; 32], [u8; 32]) {
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        let mut base = Vec::with_capacity(8 + 32 + 16);
+        base.extend_from_slice(b"nosi-ses");
+        base.extend_from_slice(shared);
+        base.extend_from_slice(&lo);
+        base.extend_from_slice(&hi);
+        let mut fwd_m = base.clone();
+        fwd_m.extend_from_slice(b"fwd");
+        let mut back_m = base;
+        back_m.extend_from_slice(b"back");
+        let mut fwd = [0u8; 32];
+        fwd.copy_from_slice(&Sha256::digest(&fwd_m));
+        let mut back = [0u8; 32];
+        back.copy_from_slice(&Sha256::digest(&back_m));
+        (fwd, back)
+    }
+
+    fn establish_session(node: &mut MeshNode, my: &Identity, peer_id: NodeId, peer_x: &[u8; 32]) {
+        let pk = x25519_dalek::PublicKey::from(*peer_x);
+        let shared = my.x.diffie_hellman(&pk);
+        let keys = direction_keys(shared.as_bytes(), node.id, peer_id);
+        node.sessions.insert(peer_id, keys);
+    }
+
+    /// Инициатор: собирает подписанный HELLO2.
+    pub fn hello2(id: &Identity) -> Vec<u8> {
+        h2_build(DOM_A, id)
+    }
+
+    /// Приёмная сторона: подпись, pin в каталоге, сессия; ответ — подписанный ACCEPT2.
+    pub fn on_hello2(
+        node: &mut MeshNode,
+        my: &Identity,
+        book: &RealCatalog,
+        hello: &[u8],
+    ) -> Result<(NodeId, Vec<u8>), HandshakeErr> {
+        let (ed_pub, x_pub) = h2_parse_verify(DOM_A, hello)?;
+        let peer_id = id_from_ed(&ed_pub);
+        book.pin(&peer_id, &ed_pub, &x_pub)?;
+        establish_session(node, my, peer_id, &x_pub);
+        Ok((peer_id, h2_build(DOM_B, my)))
+    }
+
+    /// Инициатор: подпись, id = f(ed_pub), pin в каталоге, сессия.
+    pub fn on_accept2(
+        node: &mut MeshNode,
+        my: &Identity,
+        book: &RealCatalog,
+        peer_id: NodeId,
+        accept: &[u8],
+    ) -> Result<NodeId, HandshakeErr> {
+        let (ed_pub, x_pub) = h2_parse_verify(DOM_B, accept)?;
+        if id_from_ed(&ed_pub) != peer_id {
+            return Err(HandshakeErr::UnknownPeer);
+        }
+        book.pin(&peer_id, &ed_pub, &x_pub)?;
+        establish_session(node, my, peer_id, &x_pub);
+        Ok(peer_id)
+    }
+
+    #[cfg(test)]
+    mod h2tests {
+        use super::*;
+
+        #[test]
+        fn secure_handshake_and_roundtrip() {
+            let ia = Identity::generate();
+            let ib = Identity::generate();
+            let mut na = MeshNode::from_identity(ia.clone());
+            let mut nb = MeshNode::from_identity(ib.clone());
+            let mut book_a = RealCatalog::new();
+            let id_b = book_a.register(ib.ed_pub_bytes(), ib.x_pub.to_bytes(), "node-b");
+            let mut book_b = RealCatalog::new();
+            let id_a = book_b.register(ia.ed_pub_bytes(), ia.x_pub.to_bytes(), "node-a");
+            assert_eq!(na.id, id_a);
+            assert_eq!(nb.id, id_b);
+
+            let h = hello2(&ia);
+            let (seen, accept) = on_hello2(&mut nb, &ib, &book_b, &h).unwrap();
+            assert_eq!(seen, id_a);
+            on_accept2(&mut na, &ia, &book_a, id_b, &accept).unwrap();
+
+            let pkt = na.send_secured(nb.id, b"secret-payload").unwrap();
+            let (src, inner) = nb.receive_secured(&pkt).unwrap();
+            assert_eq!(src, id_a);
+            assert_eq!(inner, b"secret-payload");
+            // обратное направление по back-ключу
+            let back = nb.send_secured(id_a, b"reply").unwrap();
+            let (_, r) = na.receive_secured(&back).unwrap();
+            assert_eq!(r, b"reply");
+        }
+
+        #[test]
+        fn tampered_secured_packet_fails() {
+            let ia = Identity::generate();
+            let ib = Identity::generate();
+            let mut na = MeshNode::from_identity(ia.clone());
+            let mut nb = MeshNode::from_identity(ib.clone());
+            let mut book_a = RealCatalog::new();
+            let id_b = book_a.register(ib.ed_pub_bytes(), ib.x_pub.to_bytes(), "b");
+            let mut book_b = RealCatalog::new();
+            let id_a = book_b.register(ia.ed_pub_bytes(), ia.x_pub.to_bytes(), "a");
+            let (_, accept) = on_hello2(&mut nb, &ib, &book_b, &hello2(&ia)).unwrap();
+            on_accept2(&mut na, &ia, &book_a, id_b, &accept).unwrap();
+
+            let mut pkt = na.send_secured(nb.id, b"payload").unwrap();
+            let n = pkt.len();
+            pkt[n - 5] ^= 1; // внутри ct||tag
+            assert_eq!(nb.receive_secured(&pkt), Err(MeshErr::AuthFail));
+        }
+
+        #[test]
+        fn stranger_not_in_catalog_rejected() {
+            let ia = Identity::generate();
+            let ib = Identity::generate();
+            let mut nb = MeshNode::from_identity(ib.clone());
+            let empty_book = RealCatalog::new();
+            assert_eq!(
+                on_hello2(&mut nb, &ib, &empty_book, &hello2(&ia)),
+                Err(HandshakeErr::UnknownPeer)
+            );
+        }
+
+        #[test]
+        fn forged_signature_rejected() {
+            let ia = Identity::generate();
+            let ib = Identity::generate();
+            let mut nb = MeshNode::from_identity(ib.clone());
+            let mut book_b = RealCatalog::new();
+            book_b.register(ia.ed_pub_bytes(), ia.x_pub.to_bytes(), "a");
+            let mut h = hello2(&ia);
+            let n = h.len();
+            h[n - 1] ^= 1; // бит подписи
+            assert_eq!(
+                on_hello2(&mut nb, &ib, &book_b, &h),
+                Err(HandshakeErr::BadSignature)
+            );
+        }
+
+        #[test]
+        fn session_required_before_send() {
+            let mut na = MeshNode::from_identity(Identity::generate());
+            assert_eq!(
+                na.send_secured([1u8; 8], b"x"),
+                Err(MeshErr::NoSession)
+            );
         }
     }
 }
