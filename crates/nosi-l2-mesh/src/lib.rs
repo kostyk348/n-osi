@@ -55,7 +55,8 @@ pub fn derive_id(key: &Key) -> NodeId {
     fnv64(key).to_be_bytes()
 }
 
-pub trait Aead {
+/// AEAD-алгоритм (Send — Daemon переезжает в Arc<Mutex> между потоками).
+pub trait Aead: Send {
     fn seal(&self, key: &Key, nonce: u64, aad: &[u8], pt: &[u8]) -> Vec<u8>;
     fn open(&self, key: &Key, nonce: u64, aad: &[u8], ct: &[u8]) -> Result<Vec<u8>, MeshErr>;
 }
