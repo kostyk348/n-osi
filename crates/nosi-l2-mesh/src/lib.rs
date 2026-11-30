@@ -733,7 +733,7 @@ pub mod handshake2 {
             let mut book_a = RealCatalog::new();
             let id_b = book_a.register(ib.ed_pub_bytes(), ib.x_pub.to_bytes(), "b");
             let mut book_b = RealCatalog::new();
-            let id_a = book_b.register(ia.ed_pub_bytes(), ia.x_pub.to_bytes(), "a");
+            let _id_a = book_b.register(ia.ed_pub_bytes(), ia.x_pub.to_bytes(), "a");
             let (_, accept) = on_hello2(&mut nb, &ib, &book_b, &hello2(&ia)).unwrap();
             on_accept2(&mut na, &ia, &book_a, id_b, &accept).unwrap();
 

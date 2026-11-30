@@ -1,8 +1,8 @@
 //! L3 — Capability & Causal State Bus (N-OSI).
 //!
-//! State Capsule — фиксированная схема, 124 байта заголовка, big-endian:
+//! State Capsule — фиксированная схема, 125 байт заголовка, big-endian:
 //! `schema_id u32 | flags u16 | seq u64 | ttl_ms u16 | signer [u8;32] | sig [u8;64] |
-//!  cap_resource u32 | cap_op u8 | cap_uses u8 | cap_expires_ms u32 | payload_len u16 | payload`
+//!  cap_resource u32 | cap_op u8 | cap_uses u16 | cap_expires_ms u32 | payload_len u16 | payload`
 //!
 //! Инварианты уровня:
 //! * строгий парсинг: неизвестный флаг/схема, лишние байты, payload не по схеме — отброс;
@@ -18,14 +18,20 @@ use std::fmt;
 use ed25519_dalek::{Signer, SigningKey, Verifier};
 
 pub const SCHEMA_DEMO_SETPOINT: u32 = 1;
-pub const HDR_LEN: usize = 124;
+/// Схема туннелирования: payload = сырой IP-пакет (v4/v6), не короче IP-заголовка.
+pub const SCHEMA_TUN_PKT: u32 = 2;
+pub const HDR_LEN: usize = 125;
 /// Зарезервировано: любой установленный бит флагов = ошибка парсинга.
 pub const FLAG_KNOWN_MASK: u16 = 0;
+/// Минимальная длина IP-пакета (заголовок IPv4).
+pub const IP_MIN_LEN: usize = 20;
 
-/// Коды операций демо-схемы (контракт L3 ↔ L4, те же значения в nosi-l4-compute).
+/// Коды операций (контракт L3 ↔ L4/демон, те же значения в потребителях).
 pub const OP_SET: u8 = 1;
 pub const OP_START: u8 = 2;
 pub const OP_STOP: u8 = 3;
+/// Перенос туннелированного трафика к владельцу ресурса.
+pub const OP_TUN_SEND: u8 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapsuleErr {
@@ -66,16 +72,16 @@ pub struct Capability {
     pub sig: [u8; 64],
     pub resource: u32,
     pub op: u8,
-    pub uses: u8,
+    pub uses: u16,
     pub expires_ms: u32,
 }
 
 fn cap_message(cap: &Capability) -> Vec<u8> {
-    let mut m = Vec::with_capacity(8 + 4 + 1 + 1 + 4);
+    let mut m = Vec::with_capacity(8 + 4 + 1 + 2 + 4);
     m.extend_from_slice(b"nosi-cap");
     m.extend_from_slice(&cap.resource.to_be_bytes());
     m.push(cap.op);
-    m.push(cap.uses);
+    m.extend_from_slice(&cap.uses.to_be_bytes());
     m.extend_from_slice(&cap.expires_ms.to_be_bytes());
     m
 }
@@ -85,7 +91,7 @@ pub fn sign_capability(
     ed: &SigningKey,
     resource: u32,
     op: u8,
-    uses: u8,
+    uses: u16,
     expires_ms: u32,
 ) -> Capability {
     let unsigned = Capability {
@@ -120,7 +126,7 @@ pub fn encode(c: &Capsule) -> Vec<u8> {
     b.extend_from_slice(&c.cap.sig);
     b.extend_from_slice(&c.cap.resource.to_be_bytes());
     b.push(c.cap.op);
-    b.push(c.cap.uses);
+    b.extend_from_slice(&c.cap.uses.to_be_bytes());
     b.extend_from_slice(&c.cap.expires_ms.to_be_bytes());
     b.extend_from_slice(&(c.payload.len() as u16).to_be_bytes());
     b.extend_from_slice(&c.payload);
@@ -139,9 +145,9 @@ pub fn parse(buf: &[u8]) -> Result<Capsule, CapsuleErr> {
     let sig: [u8; 64] = buf[48..112].try_into().unwrap();
     let resource = u32::from_be_bytes(buf[112..116].try_into().unwrap());
     let op = buf[116];
-    let uses = buf[117];
-    let expires_ms = u32::from_be_bytes(buf[118..122].try_into().unwrap());
-    let plen = u16::from_be_bytes(buf[122..124].try_into().unwrap()) as usize;
+    let uses = u16::from_be_bytes(buf[117..119].try_into().unwrap());
+    let expires_ms = u32::from_be_bytes(buf[119..123].try_into().unwrap());
+    let plen = u16::from_be_bytes(buf[123..125].try_into().unwrap()) as usize;
 
     if flags & !FLAG_KNOWN_MASK != 0 {
         return Err(CapsuleErr::UnknownFlag);
@@ -157,12 +163,20 @@ pub fn parse(buf: &[u8]) -> Result<Capsule, CapsuleErr> {
     }
     let payload = buf[HDR_LEN..].to_vec();
 
-    if schema_id != SCHEMA_DEMO_SETPOINT {
-        return Err(CapsuleErr::UnknownSchema);
-    }
-    // Демо-схема: ровно 3 байта — op u8 + arg u16 BE.
-    if payload.len() != 3 {
-        return Err(CapsuleErr::BadPayload);
+    match schema_id {
+        // Демо-схема: ровно 3 байта — op u8 + arg u16 BE.
+        SCHEMA_DEMO_SETPOINT => {
+            if payload.len() != 3 {
+                return Err(CapsuleErr::BadPayload);
+            }
+        }
+        // Туннель: сырой IP-пакет, не короче заголовка IPv4.
+        SCHEMA_TUN_PKT => {
+            if payload.len() < IP_MIN_LEN {
+                return Err(CapsuleErr::BadPayload);
+            }
+        }
+        _ => return Err(CapsuleErr::UnknownSchema),
     }
     Ok(Capsule {
         schema_id,
@@ -199,7 +213,7 @@ impl ReplayGuard {
 /// Реестр: ресурс → владелец (ed_pub) + остаток использований по каждой подписи.
 pub struct CapabilityStore {
     owners: HashMap<u32, [u8; 32]>,
-    spent: HashMap<[u8; 64], u8>,
+    spent: HashMap<[u8; 64], u16>,
 }
 
 impl CapabilityStore {
@@ -325,6 +339,33 @@ mod tests {
         // валидно; uses=1 — подпись сгорает после первой траты и не воскресает
         store.validate_and_spend(&c, 100).unwrap();
         assert_eq!(store.validate_and_spend(&c, 100), Err(CapsuleErr::Exhausted));
+    }
+
+    #[test]
+    fn multi_use_capability_and_tunnel_schema() {
+        // uses=3: три траты подряд, четвёртая — Exhausted
+        let c = sign_capability(&owner(), 0x77, OP_TUN_SEND, 3, u32::MAX);
+        let mut store = CapabilityStore::new();
+        store.set_owner(0x77, c.signer);
+        store.validate_and_spend(&c, 0).unwrap();
+        store.validate_and_spend(&c, 0).unwrap();
+        store.validate_and_spend(&c, 0).unwrap();
+        assert_eq!(store.validate_and_spend(&c, 0), Err(CapsuleErr::Exhausted));
+
+        // схема туннеля: сырой IP-пакет проходит, короткий payload — отброс
+        let mut ip = vec![0x45u8, 0, 0, 40]; // начало IPv4-заголовка
+        ip.resize(20, 0);
+        let tc = Capsule {
+            schema_id: SCHEMA_TUN_PKT,
+            seq: 7,
+            ttl_ms: 1000,
+            cap: sign_capability(&owner(), 0x77, OP_TUN_SEND, 9, u32::MAX),
+            payload: ip.clone(),
+        };
+        assert_eq!(parse(&encode(&tc)).unwrap().payload, ip);
+        let mut short = tc.clone();
+        short.payload = vec![0x45];
+        assert_eq!(parse(&encode(&short)), Err(CapsuleErr::BadPayload));
     }
 
     /// Бенч: 1 млн разборов капсулы.

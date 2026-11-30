@@ -1,0 +1,10 @@
+[package]
+name = "nosi-daemon"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+
+[dependencies]
+nosi-l2-mesh = { path = "../nosi-l2-mesh" }
+nosi-l3-capsule = { path = "../nosi-l3-capsule" }
+nosi-carrier = { path = "../nosi-carrier" }

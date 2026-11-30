@@ -127,4 +127,66 @@ mod tests {
         assert!(a.port() > 0);
         Ok(())
     }
+
+    /// Бенч: пропускная способность UDP-карриера на loopback (пакет 1200 Б).
+    /// Запуск: cargo test --release -p nosi-carrier -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_udp_throughput_loopback() -> std::io::Result<()> {
+        use std::io::ErrorKind;
+        let ca = UdpCarrier::bind("127.0.0.1:0")?;
+        let cb = UdpCarrier::bind("127.0.0.1:0")?;
+        let addr_b = cb.local_addr()?;
+
+        const PKT: usize = 1200;
+        let pkt = vec![0u8; PKT];
+        let dur = Duration::from_secs(2);
+        let t0 = Instant::now();
+
+        let mut sent = 0usize;
+        let mut recvd_bytes = 0usize;
+        let mut recvd_pkts = 0usize;
+        while t0.elapsed() < dur {
+            // одна попытка отправки + дренаж до 64 пакетов приёма
+            match ca.send_to(&pkt, addr_b) {
+                Ok(n) if n == PKT => sent += 1,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+                _ => {}
+            }
+            for _ in 0..64 {
+                match cb.try_recv() {
+                    Some((buf, _)) => {
+                        recvd_pkts += 1;
+                        recvd_bytes += buf.len();
+                    }
+                    None => break,
+                }
+            }
+        }
+        // добираем остаток из буферов
+        let deadline = t0 + dur + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            match cb.try_recv() {
+                Some((buf, _)) => {
+                    recvd_pkts += 1;
+                    recvd_bytes += buf.len();
+                }
+                None => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+        let secs = 2.0;
+        let mbps_rx = recvd_bytes as f64 * 8.0 / secs / 1e6;
+        let mbps_tx = sent as f64 * PKT as f64 * 8.0 / secs / 1e6;
+        let loss = if sent > 0 {
+            (1.0 - recvd_pkts as f64 / sent as f64) * 100.0
+        } else {
+            0.0
+        };
+        println!(
+            "UDP loopback ({} Б/пакет, 2 c): отправлено {} ({:.0} Мбит/с), принято {} пакетов = {:.0} Мбит/с, потери {:.1}%",
+            PKT, sent, mbps_tx, recvd_pkts, mbps_rx, loss
+        );
+        Ok(())
+    }
 }

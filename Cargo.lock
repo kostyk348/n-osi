@@ -216,6 +216,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nosi-daemon"
+version = "0.1.0"
+dependencies = [
+ "nosi-carrier",
+ "nosi-l2-mesh",
+ "nosi-l3-capsule",
+]
+
+[[package]]
 name = "nosi-l1-link"
 version = "0.1.0"
 
