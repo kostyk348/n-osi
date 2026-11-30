@@ -17,7 +17,53 @@ use nosi_carrier::UdpCarrier;
 use nosi_l2_mesh::{CreditLedger, HandshakeErr, MeshErr, MeshNode, NodeId};
 use nosi_l3_capsule::*;
 
-pub use nosi_l3_capsule::{IP_MIN_LEN, OP_TUN_SEND, SCHEMA_TUN_PKT};
+pub use nosi_l3_capsule::{HTTP_MIN_LEN, IP_MIN_LEN, OP_TUN_SEND, SCHEMA_HTTP, SCHEMA_TUN_PKT};
+
+/// HTTP-мост: вид сообщения в payload схемы SCHEMA_HTTP — запрос.
+pub const HTTP_REQ: u8 = 1;
+/// HTTP-мост: вид сообщения — ответ.
+pub const HTTP_RESP: u8 = 2;
+
+/// Минимальный HTTP-запрос GET (мост MVP поддерживает только GET).
+pub fn http_get_request(path: &str) -> Vec<u8> {
+    format!("GET {path} HTTP/1.1\r\nHost: nosi\r\nConnection: close\r\n\r\n").into_bytes()
+}
+
+/// Путь из первой строки запроса; не-GET → None.
+pub fn parse_request_path(req: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(req).ok()?;
+    let line = s.lines().next()?;
+    let mut it = line.split_whitespace();
+    let method = it.next()?;
+    if method != "GET" {
+        return None;
+    }
+    it.next().map(|p| p.to_string())
+}
+
+/// Минимальный HTTP-ответ с Content-Length и Connection: close.
+pub fn http_response(status: &str, body: &[u8]) -> Vec<u8> {
+    let mut r = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+    r.extend_from_slice(body);
+    r
+}
+
+/// Файл из каталога с санитизацией: только внутрь root, без `..`,
+/// `/` → index.html. Возвращает None, если файл вне root или не читается.
+pub fn serve_file(root: &std::path::Path, path: &str) -> Option<Vec<u8>> {
+    let p = path.trim_start_matches('/');
+    let p = if p.is_empty() { "index.html" } else { p };
+    if p.split('/').any(|seg| seg == ".." || seg.is_empty() && p.contains("//")) {
+        return None;
+    }
+    let full = root.join(p);
+    let canon_root = root.canonicalize().ok()?;
+    let canon = full.canonicalize().ok()?;
+    if !canon.starts_with(&canon_root) {
+        return None;
+    }
+    std::fs::read(canon).ok()
+}
 
 /// Тег полезной нагрузки защищённого канала: данные (капсула с IP-пакетом).
 pub const MSG_DATA: u8 = 0x01;
@@ -163,6 +209,10 @@ pub struct Daemon {
     pub max_retx: u8,
     /// Пакеты, брошенные после исчерпания ретрансмиссий.
     pub loss_dropped: u64,
+    /// Входящие HTTP-запросы моста (серверная сторона).
+    http_req_in: std::collections::VecDeque<(u64, Vec<u8>)>,
+    /// Входящие HTTP-ответы моста (клиентская сторона).
+    http_resp_in: std::collections::VecDeque<(u64, Vec<u8>)>,
 }
 
 impl Daemon {
@@ -189,6 +239,8 @@ impl Daemon {
             retx_timeout_ms: 200,
             max_retx: 3,
             loss_dropped: 0,
+            http_req_in: Default::default(),
+            http_resp_in: Default::default(),
         }
     }
 
@@ -257,21 +309,18 @@ impl Daemon {
         Ok(())
     }
 
-    /// Отправка одного IP-пакета в туннель.
-    pub fn push_ip(&mut self, ip: &[u8]) -> Result<(), DaemonErr> {
-        if ip.len() < IP_MIN_LEN {
-            return Err(DaemonErr::Capsule(CapsuleErr::BadPayload));
-        }
+    /// Отправка капсулы в туннель (единый путь: права, кредиты, ретрансмиты).
+    fn send_capsule(&mut self, schema: u32, payload: Vec<u8>) -> Result<(), DaemonErr> {
         let Some(t) = self.tunnel.as_mut() else {
             return Err(DaemonErr::NoTunnel);
         };
         t.seq += 1;
         let capsule = Capsule {
-            schema_id: SCHEMA_TUN_PKT,
+            schema_id: schema,
             seq: t.seq,
             ttl_ms: 1000,
             cap: t.cap_out,
-            payload: ip.to_vec(),
+            payload,
         };
         let inner = encode(&capsule);
         // конверт L2: 24 байта заголовка + тег + inner + 16 байт poly-тега
@@ -281,18 +330,46 @@ impl Daemon {
         msg.push(MSG_DATA);
         msg.extend_from_slice(&inner);
         let pkt = self.node.send_secured(t.peer_id, &msg)?;
+        let peer_addr = t.peer_addr;
         self.carrier
-            .send_to(&pkt, t.peer_addr)
+            .send_to(&pkt, peer_addr)
             .map_err(|e| DaemonErr::Io(e.to_string()))?;
         self.unacked.push_back(Unacked {
             seq: t.seq,
             sent_at: self.clock_ms,
             tries: 0,
             cost,
-            peer_addr: t.peer_addr,
+            peer_addr,
             pkt,
         });
         Ok(())
+    }
+
+    /// Отправка одного IP-пакета в туннель.
+    pub fn push_ip(&mut self, ip: &[u8]) -> Result<(), DaemonErr> {
+        if ip.len() < IP_MIN_LEN {
+            return Err(DaemonErr::Capsule(CapsuleErr::BadPayload));
+        }
+        self.send_capsule(SCHEMA_TUN_PKT, ip.to_vec())
+    }
+
+    /// HTTP-мост: запрос или ответ через туннель (тот же путь прав/кредитов/ретрансмиссий).
+    pub fn send_http(&mut self, kind: u8, req_id: u64, data: &[u8]) -> Result<(), DaemonErr> {
+        let mut payload = Vec::with_capacity(HTTP_MIN_LEN + data.len());
+        payload.push(kind);
+        payload.extend_from_slice(&req_id.to_be_bytes());
+        payload.extend_from_slice(data);
+        self.send_capsule(SCHEMA_HTTP, payload)
+    }
+
+    /// Серверная сторона моста: забрать входящий HTTP-запрос.
+    pub fn take_http_req(&mut self) -> Option<(u64, Vec<u8>)> {
+        self.http_req_in.pop_front()
+    }
+
+    /// Клиентская сторона моста: забрать входящий HTTP-ответ.
+    pub fn take_http_resp(&mut self) -> Option<(u64, Vec<u8>)> {
+        self.http_resp_in.pop_front()
     }
 
     /// Прогон часов и служебной работы: ретрансмиты + пакетный ACK.
@@ -390,10 +467,21 @@ impl Daemon {
                 let capl = parse(&inner[1..])?;
                 self.replay_in.check(capl.seq)?;
                 self.caps_in.validate_and_spend(&capl.cap, self.now_ms)?;
-                if capl.schema_id != SCHEMA_TUN_PKT {
-                    return Err(DaemonErr::Capsule(CapsuleErr::UnknownSchema));
+                match capl.schema_id {
+                    SCHEMA_TUN_PKT => tun.write_in(&capl.payload),
+                    SCHEMA_HTTP => {
+                        // [kind u8][req_id u64][данные]
+                        let kind = capl.payload[0];
+                        let id = u64::from_be_bytes(capl.payload[1..9].try_into().unwrap());
+                        let data = capl.payload[9..].to_vec();
+                        match kind {
+                            HTTP_REQ => self.http_req_in.push_back((id, data)),
+                            HTTP_RESP => self.http_resp_in.push_back((id, data)),
+                            _ => return Err(DaemonErr::BadMsg),
+                        }
+                    }
+                    _ => return Err(DaemonErr::Capsule(CapsuleErr::UnknownSchema)),
                 }
-                tun.write_in(&capl.payload);
                 self.ack_pending.push(capl.seq);
                 Ok(Handle::Data)
             }
@@ -663,6 +751,92 @@ mod tests {
         assert_eq!(tun_b.delivered.iter().filter(|p| **p == ip_pkt(8)).count(), 1);
         // кредит за неподтверждённый пакет не возвращён
         assert_eq!(da.credits_balance_to(db.node.id), 100_000 - cost);
+    }
+
+    /// HTTP-мост: запрос клиента → сервер по туннелю → ответ обратно,
+    /// тот же путь прав/кредитов/ретрансмиссий, что у IP-пакетов.
+    #[test]
+    fn http_roundtrip_over_udp_loopback() {
+        let da = Daemon::new(MeshNode::from_identity(ia()), UdpCarrier::bind("127.0.0.1:0").unwrap());
+        let db = Daemon::new(MeshNode::from_identity(ib()), UdpCarrier::bind("127.0.0.1:0").unwrap());
+        let addr_a = da.carrier.local_addr().unwrap();
+        let addr_b = db.carrier.local_addr().unwrap();
+        let (mut da, mut db) = handshake_pair(da, db);
+        da.establish_out(db.node.id, addr_b, db.issue_tunnel_cap().unwrap(), 1_000_000);
+        db.establish_out(da.node.id, addr_a, da.issue_tunnel_cap().unwrap(), 1_000_000);
+        da.peer_session(db.node.id, addr_b);
+        db.peer_session(da.node.id, addr_a);
+
+        let mut cat_a = RealCatalog::new();
+        cat_a.register(ib().ed_pub_bytes(), ib().x_pub.to_bytes(), "b");
+        let mut cat_b = RealCatalog::new();
+        cat_b.register(ia().ed_pub_bytes(), ia().x_pub.to_bytes(), "a");
+        let mut tun_dummy = FakeTun::new();
+
+        // клиент шлёт GET /site.html
+        let req = http_get_request("/site.html");
+        da.send_http(HTTP_REQ, 42, &req).unwrap();
+
+        // сервер получает запрос
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut got_req = None;
+        while Instant::now() < deadline && got_req.is_none() {
+            if let Some((pkt, from)) = db.carrier.try_recv() {
+                let _ = db.handle_datagram(&pkt, from, &mut tun_dummy, &mut cat_b, &ib(), false);
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if let Some((id, r)) = db.take_http_req() {
+                assert_eq!(id, 42);
+                assert_eq!(parse_request_path(&r).as_deref(), Some("/site.html"));
+                got_req = Some(());
+            }
+        }
+        assert!(got_req.is_some());
+
+        // сервер отвечает
+        let resp = http_response("200 OK", b"<h1>N-OSI site</h1>");
+        db.send_http(HTTP_RESP, 42, &resp).unwrap();
+
+        // клиент получает ответ ровно для своего req_id
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut got_resp = None;
+        while Instant::now() < deadline && got_resp.is_none() {
+            if let Some((pkt, from)) = da.carrier.try_recv() {
+                let _ = da.handle_datagram(&pkt, from, &mut tun_dummy, &mut cat_a, &ia(), false);
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if let Some((id, r)) = da.take_http_resp() {
+                assert_eq!(id, 42);
+                got_resp = Some(r);
+            }
+        }
+        assert_eq!(got_resp.unwrap(), resp);
+    }
+
+    #[test]
+    fn serve_file_sanitizes_paths() {
+        let tmp = std::env::temp_dir().join(format!("nosi_serve_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("index.html"), b"<p>nosi page</p>").unwrap();
+        assert_eq!(serve_file(&tmp, "/"), Some(b"<p>nosi page</p>".to_vec()));
+        assert_eq!(serve_file(&tmp, "/../Cargo.toml"), None);
+        assert_eq!(serve_file(&tmp, "/../../etc/passwd"), None);
+        assert_eq!(serve_file(&tmp, "/missing.html"), None);
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn request_path_helpers() {
+        assert_eq!(
+            parse_request_path(b"GET /a/b?q=1 HTTP/1.1\r\nHost: x\r\n\r\n"),
+            Some("/a/b?q=1".into())
+        );
+        assert_eq!(parse_request_path(b"POST /x HTTP/1.1\r\n\r\n"), None);
+        let r = http_response("200 OK", b"hi");
+        assert!(r.starts_with(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"));
+        assert!(r.ends_with(b"hi"));
     }
 
     /// Повторная установка туннеля для того же пира не сбрасывает seq (иначе приём

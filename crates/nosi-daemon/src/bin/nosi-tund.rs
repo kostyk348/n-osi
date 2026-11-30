@@ -22,8 +22,13 @@ mod linux {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use nosi_carrier::UdpCarrier;
-    use nosi_daemon::{Daemon, Handle, TunPort, DEFAULT_GRANT};
+    use nosi_daemon::{
+        http_response, parse_request_path, serve_file, Daemon, Handle, TunPort, DEFAULT_GRANT,
+        HTTP_REQ, HTTP_RESP,
+    };
     use nosi_l2_mesh::{handshake2, id_from_ed, Identity, MeshNode, RealCatalog};
     use nosi_tun::tun::TunDevice;
 
@@ -62,6 +67,8 @@ mod linux {
         let mut key_hex: Option<String> = None;
         let mut peer: Option<SocketAddr> = None;
         let mut tofu = false;
+        let mut serve: Option<std::path::PathBuf> = None;
+        let mut bridge: Option<String> = None;
         let mut it = std::env::args().skip(1);
         while let Some(a) = it.next() {
             match a.as_str() {
@@ -70,6 +77,8 @@ mod linux {
                 "--key-hex" => key_hex = it.next(),
                 "--peer" => peer = Some(it.next().expect("--peer требует адрес").parse().expect("--peer ip:port")),
                 "--tofu" => tofu = true,
+                "--serve" => serve = Some(it.next().expect("--serve требует каталог").into()),
+                "--bridge" => bridge = it.next(),
                 other => {
                     eprintln!("неизвестный аргумент {other}; см. шапку файла");
                     std::process::exit(2);
@@ -104,6 +113,90 @@ mod linux {
                 eprintln!("push_ip: {e}");
             }
         });
+
+        // Сервер HTTP (--serve): запросы из туннеля → файлы каталога → ответ
+        if let Some(root) = serve {
+            let d_serve = daemon.clone();
+            println!("http-сервер: каталог {:?}", root);
+            std::thread::spawn(move || loop {
+                let job = d_serve.lock().unwrap().take_http_req();
+                if let Some((id, req)) = job {
+                    let path = parse_request_path(&req).unwrap_or_default();
+                    let (status, body) = match serve_file(&root, &path) {
+                        Some(b) => ("200 OK", b),
+                        None => ("404 Not Found", b"not found".to_vec()),
+                    };
+                    let resp = http_response(status, &body);
+                    let mut d = d_serve.lock().unwrap();
+                    if let Err(e) = d.send_http(HTTP_RESP, id, &resp) {
+                        eprintln!("serve: {e}");
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            });
+        }
+
+        // Мост HTTP (--bridge): браузер → локальный TCP → туннель → сервер
+        if let Some(addr) = bridge {
+            let d_bridge = daemon.clone();
+            let listener = std::net::TcpListener::bind(&addr).expect("bridge bind");
+            println!("http-мост: слушаю {addr} (только localhost!)");
+            std::thread::spawn(move || {
+                let next_id = Arc::new(AtomicU64::new(1));
+                for conn in listener.incoming() {
+                    let Ok(mut conn) = conn else { continue };
+                    let d = d_bridge.clone();
+                    let idc = next_id.clone();
+                    std::thread::spawn(move || {
+                        let id = idc.fetch_add(1, Ordering::Relaxed);
+                        // читаем запрос до конца заголовков (GET MVP)
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        loop {
+                            use std::io::Read;
+                            match conn.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 65536 {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        {
+                            let mut d = d.lock().unwrap();
+                            if let Err(e) = d.send_http(HTTP_REQ, id, &buf) {
+                                eprintln!("bridge: {e}");
+                                return;
+                            }
+                        }
+                        // ждём ответ для этого req_id
+                        let deadline = Instant::now() + Duration::from_secs(10);
+                        loop {
+                            if Instant::now() > deadline {
+                                return;
+                            }
+                            let mut d = d.lock().unwrap();
+                            if let Some((rid, resp)) = d.take_http_resp() {
+                                if rid == id {
+                                    use std::io::Write;
+                                    let _ = conn.write_all(&resp);
+                                    let _ = conn.flush();
+                                    return;
+                                }
+                                // чужой id не наш — вернуть нельзя (однопоточность моста MVP),
+                                // запросы браузера идут последовательно
+                            }
+                            drop(d);
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                    });
+                }
+            });
+        }
 
         // Главный цикл: карриер → диспетчер; периодический HELLO, пока нет туннеля
         let mut catalog = RealCatalog::new();

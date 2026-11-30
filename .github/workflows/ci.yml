@@ -33,13 +33,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: e2e — два TUN, ping через оверлей
+      - name: e2e — два TUN, ping и сайт через оверлей
         run: |
           cargo build --release -p nosi-daemon
           KA=1111111111111111111111111111111111111111111111111111111111111111
           KB=2222222222222222222222222222222222222222222222222222222222222222
-          sudo target/release/nosi-tund --bind 127.0.0.1:41001 --tun nosi0 --key-hex "$KA" --peer 127.0.0.1:41002 --tofu > daemon_a.log 2>&1 &
-          sudo target/release/nosi-tund --bind 127.0.0.1:41002 --tun nosi1 --key-hex "$KB" --peer 127.0.0.1:41001 --tofu > daemon_b.log 2>&1 &
+          mkdir -p /tmp/site && printf 'N-OSI site served through the overlay' > /tmp/site/index.html
+          sudo target/release/nosi-tund --bind 127.0.0.1:41001 --tun nosi0 --key-hex "$KA" --peer 127.0.0.1:41002 --tofu --bridge 127.0.0.1:18080 > daemon_a.log 2>&1 &
+          sudo target/release/nosi-tund --bind 127.0.0.1:41002 --tun nosi1 --key-hex "$KB" --peer 127.0.0.1:41001 --tofu --serve /tmp/site > daemon_b.log 2>&1 &
           sleep 2
           sudo ip addr add 10.66.0.1/30 dev nosi0
           sudo ip addr add 10.66.0.2/30 dev nosi1
@@ -50,4 +51,7 @@ jobs:
           echo "--- daemon_b ---"; cat daemon_b.log
           ping -c 3 -W 2 10.66.0.2
           ping -c 3 -W 2 10.66.0.1
+          echo "--- сайт через оверлей (curl → мост → туннель → сервер) ---"
+          curl -s http://127.0.0.1:18080/ | grep 'N-OSI site served through the overlay'
+          curl -s -o /dev/null -w 'HTTP %{http_code}\n' http://127.0.0.1:18080/missing.html | grep 404
           pkill -f nosi-tund || true

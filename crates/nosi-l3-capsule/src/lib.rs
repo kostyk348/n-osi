@@ -20,6 +20,10 @@ use ed25519_dalek::{Signer, SigningKey, Verifier};
 pub const SCHEMA_DEMO_SETPOINT: u32 = 1;
 /// Схема туннелирования: payload = сырой IP-пакет (v4/v6), не короче IP-заголовка.
 pub const SCHEMA_TUN_PKT: u32 = 2;
+/// Схема HTTP-моста: payload = [kind u8][req_id u64 BE][данные запроса/ответа].
+pub const SCHEMA_HTTP: u32 = 3;
+/// Минимальная длина HTTP-сообщения моста.
+pub const HTTP_MIN_LEN: usize = 9;
 pub const HDR_LEN: usize = 125;
 /// Зарезервировано: любой установленный бит флагов = ошибка парсинга.
 pub const FLAG_KNOWN_MASK: u16 = 0;
@@ -173,6 +177,12 @@ pub fn parse(buf: &[u8]) -> Result<Capsule, CapsuleErr> {
         // Туннель: сырой IP-пакет, не короче заголовка IPv4.
         SCHEMA_TUN_PKT => {
             if payload.len() < IP_MIN_LEN {
+                return Err(CapsuleErr::BadPayload);
+            }
+        }
+        // HTTP-мост: kind + req_id + данные.
+        SCHEMA_HTTP => {
+            if payload.len() < HTTP_MIN_LEN {
                 return Err(CapsuleErr::BadPayload);
             }
         }
