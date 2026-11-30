@@ -442,35 +442,36 @@ mod tests {
     /// Реальный AF_PACKET-носитель в CI (root, ubuntu): два raw-socket на одном
     /// интерфейсе обмениваются кадрами EtherType 0x88B5 — LAN без IP на живом железе.
     #[test]
-    #[ignore] // запускается только под root/CAP_NET_RAW: sudo cargo test -p nosi-eth -- --ignored
+    #[ignore] // запускается под root: sudo cargo test -p nosi-eth -- --ignored
     #[cfg(target_os = "linux")]
     fn packet_eth_real_iface_loopback() {
-        // перебор интерфейсов: пара raw-socket с РАЗНЫМИ виртуальными MAC
-        // (локально-администрируемые 02:…), первый успешный интерфейс — цель
-        let mut picked = None;
-        for iface in real_ifaces() {
-            let macs = ([0x02, 0, 0, 0, 0, 0x01], [0x02, 0, 0, 0, 0, 0x02]);
-            match (
-                PacketEthCarrier::open_with_src(&iface, macs.0),
-                PacketEthCarrier::open_with_src(&iface, macs.1),
-            ) {
-                (Ok(a), Ok(b)) => {
-                    picked = Some((a, b));
-                    eprintln!("носитель: {iface} (виртуальные MAC)");
-                    break;
-                }
-                (r1, r2) => {
-                    eprintln!(
-                        "iface {iface}: open err {:?} / {:?}",
-                        r1.err().map(|e| e.to_string()),
-                        r2.err().map(|e| e.to_string())
-                    );
-                }
-            }
-        }
-        let Some((mut a, mut b)) = picked else {
-            eprintln!("skip: ни один интерфейс не открылся (нужен root/CAP_NET_RAW)");
+        // veth-пара = «кабель» внутри ядра: кадр с nosiA появляется как ВХОДЯЩИЙ
+        // на nosiB (не зависит от поведения vSwitch и outgoing-tap)
+        let sh = |args: &[&str]| {
+            let out = std::process::Command::new("ip").args(args).output();
+            out.map(|o| o.status.success()).unwrap_or(false)
+        };
+        if !sh(&["link", "add", "nosiA", "type", "veth", "peer", "name", "nosiB"]) {
+            eprintln!("skip: не удалось создать veth-пару (нужен root/CAP_NET_ADMIN)");
             return;
+        }
+        let _ = sh(&["link", "set", "nosiA", "up"]);
+        let _ = sh(&["link", "set", "nosiB", "up"]);
+        let mut a = match PacketEthCarrier::open("nosiA") {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("skip: носитель nosiA: {e}");
+                let _ = sh(&["link", "del", "nosiA"]);
+                return;
+            }
+        };
+        let mut b = match PacketEthCarrier::open("nosiB") {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("skip: носитель nosiB: {e}");
+                let _ = sh(&["link", "del", "nosiA"]);
+                return;
+            }
         };
         let mac_a = a.local_mac();
         let mac_b = b.local_mac();
@@ -488,7 +489,8 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let payload = got.expect("кадр от A не дошёл до B");
+        let _ = sh(&["link", "del", "nosiA"]);
+        let payload = got.expect("кадр от A не дошёл до B через veth");
         let mut link = GuardedLink::new(256, 100);
         assert_eq!(link.accept(&payload).unwrap(), b"nosi-eth-real");
     }
