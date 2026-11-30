@@ -7,8 +7,6 @@
 интерфейс (NeWS) живёт наверху в жёсткой песочнице. Не «доработка 7 уровней»,
 а строгая модель с проверяемым инвариантом на каждом уровне.
 
-**Живой сайт: https://kostyk348.github.io/n-osi/**
-
 | Уровень | Название | Инвариант (чего не может случиться) |
 |---|---|---|
 | L1 | Physical & Guarded Link | битый кадр не попадает в память узла |
@@ -52,13 +50,17 @@ CI гоняет тесты на ubuntu и windows, плюс отдельная �
 | M3 ч.1 UDP-карриер + TUN-адаптер + CI | ✅ |
 | M3 ч.2 демон-склейка: цикл TUN ↔ капсулы ↔ карриер | 🔧 в работе |
 | M4 HTTP-мост: сайты из обычного браузера | план |
+| M5 raw-Ethernet L1 (LAN без IP), нормализация трафика | план |
 
+## Приватный транспорт между своими узлами
 
-Архитектура уже та самая: трафик приложений заходит в TUN как IP-пакеты →
-N-OSI заворачивает их в шифрованные капсулы → гонит поверх UDP через обычный
-интернет. E2E-шифрование по построению, управление потоком кредитами (без
-bufferbloat, без SYN-флуда). Честные отличия от Hysteria2 на сегодня: нет
-этого достаточно после склейки демона.
+Демон-склейка (M3 ч.2) даст перенос произвольного IP-трафика своих устройств
+через шифрованный оверлей: TUN → капсулы → UDP-карриер. E2E-шифрование по
+построению, управление потоком кредитами (без bufferbloat, без SYN-флуда),
+узел отвечает только подписанному пиру из каталога (zero-trust по конструкции,
+устойчивость к активному зондированию). Устойчивость к классификации трафика —
+отдельный трек в M5: нормализация размеров пакетов, shaping, cover-трафик,
+multi-path релеи — инженерный разбор в `SOLUTION.md`, §10.
 
 ## Ответ на главный вопрос ТЗ
 
@@ -81,5 +83,5 @@ model and the IP stack: Ed25519 cryptographic identity and credit-based flow
 control at L2, owner-signed capabilities with replay protection at L3,
 deterministic compute with hard interlocks at L4, and a sandboxed NeWS-style
 reactive surface at L5. M3 ships a UDP carrier (N-OSI over the plain internet)
-transport. Every layer invariant is enforced by a test (47 tests, CI on
-ubuntu/windows + root TUN bring-up). License: AGPL-3.0-or-later.
+and a Linux TUN adapter. Every layer invariant is enforced by a test (47 tests,
+CI on ubuntu/windows + root TUN bring-up). License: AGPL-3.0-or-later.

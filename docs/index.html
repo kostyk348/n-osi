@@ -66,10 +66,13 @@
 <p>UDP-карриер: одна датаграмма = один L2-конверт. Стандартный интернет и IP-стек
 не трогаются — это overlay. TUN-адаптер Linux (<code>nosi0</code>) — виртуальная
 сетевая карта; маршруты на неё ведёт владелец узла.</p>
-<pre><code>трафик приложений → TUN (nosi0) → капсулы N-OSI → UDP → интернет → другой узел
-                                          ↑ E2E: ChaCha20-Poly1305 по X25519-сессии
-                                          ↑ потокоуправление: байтовые кредиты</code></pre>
-карриера, ретрансмиссий — вехи M3 ч.2 / M4 / M5.</p>
+<pre><code>трафик своих устройств → TUN (nosi0) → капсулы N-OSI → UDP → другой узел
+                              ↑ E2E: ChaCha20-Poly1305 по X25519-сессии
+                              ↑ потокоуправление: байтовые кредиты
+                              ↑ zero-trust: чужому зонду — тишина</code></pre>
+<p>E2E-шифрование по построению, без bufferbloat и SYN-флуда; хэндшейк отвечает
+только закреплённому пиру. Устойчивость к классификации трафика — отдельный
+трек M5: нормализация размеров, shaping, cover-трафик, multi-path релеи.</p>
 
 <h2>Статус вех</h2>
 <table>
@@ -80,6 +83,7 @@
   <tr><td>M3 ч.1 UDP-карриер + TUN + CI</td><td class="ok">готово</td></tr>
   <tr><td>M3 ч.2 демон-склейка: цикл TUN ↔ капсулы ↔ карриер</td><td class="wip">в работе</td></tr>
   <tr><td>M4 HTTP-мост: сайты из браузера</td><td>план</td></tr>
+  <tr><td>M5 raw-Ethernet L1, нормализация трафика</td><td>план</td></tr>
 </table>
 
 <h2>Проверка живьём</h2>
@@ -95,11 +99,12 @@ cargo test --release -p nosi-l3-capsule -- --ignored --nocapture   # 68 нс/к�
   stack: Ed25519 identity at L2, owner-signed capabilities with replay
   protection at L3, deterministic compute with hard interlocks at L4, and a
   sandboxed NeWS-style reactive surface at L5. M3 ships a UDP carrier (N-OSI
-  over the plain internet) and a Linux TUN adapter — building blocks of a
+  over the plain internet) and a Linux TUN adapter. Every layer invariant is
+  enforced by a test.
   License: <a href="https://github.com/kostyk348/n-osi/blob/master/LICENSE">AGPL-3.0-or-later</a>.</p>
 </div>
 
-<footer>N-OSI v0.3 · обновлено 30.11.2026 · <a href="https://github.com/kostyk348/n-osi">репозиторий</a> · полное решение — <a href="https://github.com/kostyk348/n-osi/blob/master/SOLUTION.md">SOLUTION.md</a></footer>
+<footer>N-OSI v0.3.1 · обновлено 30.11.2026 · <a href="https://github.com/kostyk348/n-osi">репозиторий</a> · полное решение — <a href="https://github.com/kostyk348/n-osi/blob/master/SOLUTION.md">SOLUTION.md</a></footer>
 
 </body>
 </html>
