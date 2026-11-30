@@ -27,6 +27,11 @@ pub const HTTP_REQ: u8 = 1;
 pub const HTTP_RESP: u8 = 2;
 /// Размер HTTP-чанка (payload капсулы ≤ 65535, оставляем запас).
 pub const HTTP_CHUNK: usize = 60_000;
+/// TTL частично собранного HTTP-сообщения: неполные чанки старше — мусор, вычищается тиком.
+pub const HTTP_PARTIAL_TTL_MS: u64 = 10_000;
+/// Границы адаптивного ретрансли-таймаута.
+pub const RETX_MIN_MS: u64 = 100;
+pub const RETX_MAX_MS: u64 = 2000;
 
 /// Минимальный HTTP-запрос GET (мост MVP поддерживает только GET).
 pub fn http_get_request(path: &str) -> Vec<u8> {
@@ -212,6 +217,10 @@ pub struct Daemon {
     pub clock_ms: u64,
     /// Таймаут ретрансмита, мс.
     pub retx_timeout_ms: u64,
+    /// Адаптивный таймаут по RTT (opt-in: выключен — тесты остаются детерминированными).
+    pub adaptive_retx: bool,
+    /// Сглаженный RTT (мс); 0 = нет выборки.
+    srtt_ms: u64,
     /// Максимум ретрансмиссий одного пакета; дальше — дроп.
     pub max_retx: u8,
     /// Пакеты, брошенные после исчерпания ретрансмиссий.
@@ -220,9 +229,9 @@ pub struct Daemon {
     http_req_in: std::collections::VecDeque<(NodeId, u64, Vec<u8>)>,
     /// Входящие HTTP-ответы моста (клиентская сторона): (пир, id, данные).
     http_resp_in: std::collections::VecDeque<(NodeId, u64, Vec<u8>)>,
-    /// Частично собранные HTTP-чанки: (пир, kind, id) → (total, части).
+    /// Частично собранные HTTP-чанки: (пир, kind, id) → (первый_чанк_мс, total, части).
     http_partial:
-        std::collections::HashMap<(NodeId, u8, u64), (usize, std::collections::HashMap<u16, Vec<u8>>)>,
+        std::collections::HashMap<(NodeId, u8, u64), (u64, usize, std::collections::HashMap<u16, Vec<u8>>)>,
 }
 
 impl Daemon {
@@ -247,6 +256,8 @@ impl Daemon {
             ack_pending: Vec::new(),
             clock_ms: 0,
             retx_timeout_ms: 200,
+            adaptive_retx: false,
+            srtt_ms: 0,
             max_retx: 3,
             loss_dropped: 0,
             http_req_in: Default::default(),
@@ -399,11 +410,20 @@ impl Daemon {
         Some(data)
     }
 
+    /// Число незавершённых сборок HTTP-сообщений (диагностика/тесты).
+    pub fn partial_len(&self) -> usize {
+        self.http_partial.len()
+    }
+
     /// Прогон часов и служебной работы: ретрансмиты + пакетный ACK.
     /// Вызывающий код заранее выставляет `clock_ms` (bin — реальное время; тесты — вручную).
     /// Возвращает число ретрансмиссий.
     pub fn tick(&mut self) -> Result<usize, DaemonErr> {
         let now = self.clock_ms;
+        // TTL-чистка: частично собранные HTTP-сообщения старше TTL — мусор от
+        // потерянных чанков; чанки вернутся ретрансмиссией и соберутся заново
+        self.http_partial
+            .retain(|_, v| now.saturating_sub(v.0) < HTTP_PARTIAL_TTL_MS);
         // ретрансмиты: сначала решаем, что пересылать (чистая фаза), затем шлём
         let mut resend: Vec<Unacked> = Vec::new();
         let mut keep: std::collections::VecDeque<Unacked> = Default::default();
@@ -419,6 +439,10 @@ impl Daemon {
             } else {
                 keep.push_back(u);
             }
+        }
+        // адаптация: были ретрансмиты — путь деградировал, таймаут растёт
+        if self.adaptive_retx && !resend.is_empty() {
+            self.retx_timeout_ms = (self.retx_timeout_ms * 2).clamp(RETX_MIN_MS, RETX_MAX_MS);
         }
         let retx = resend.len();
         for u in &resend {
@@ -513,13 +537,13 @@ impl Daemon {
                         let slot = self
                             .http_partial
                             .entry((src, kind, id))
-                            .or_insert((total, std::collections::HashMap::new()));
-                        if total != slot.0 {
+                            .or_insert((self.clock_ms, total, std::collections::HashMap::new()));
+                        if total != slot.1 {
                             return Err(DaemonErr::BadMsg); // разные total у одного id
                         }
-                        slot.1.insert(idx as u16, data);
-                        if slot.1.len() == total {
-                            let (_, parts) = self.http_partial.remove(&(src, kind, id)).unwrap();
+                        slot.2.insert(idx as u16, data);
+                        if slot.2.len() == total {
+                            let (_, total, parts) = self.http_partial.remove(&(src, kind, id)).unwrap();
                             let mut full = Vec::new();
                             for i in 0..total as u16 {
                                 full.extend_from_slice(parts.get(&i).ok_or(DaemonErr::BadMsg)?);
@@ -551,6 +575,16 @@ impl Daemon {
                         let u = self.unacked.remove(pos).unwrap();
                         // ACK = возврат кредитов канала (получатель подтвердил приём)
                         self.credits.refund(self.node.id, src, u.cost);
+                        // RTT-выборка: пакет подтвердили с первой попытки — путь здоров
+                        if self.adaptive_retx && u.tries == 0 && self.clock_ms > u.sent_at {
+                            let rtt = self.clock_ms - u.sent_at;
+                            self.srtt_ms = if self.srtt_ms == 0 {
+                                rtt
+                            } else {
+                                self.srtt_ms * 7 / 8 + rtt / 8
+                            };
+                            self.retx_timeout_ms = (self.srtt_ms * 4).clamp(RETX_MIN_MS, RETX_MAX_MS);
+                        }
                     }
                 }
                 Ok(Handle::Ack)
@@ -1249,6 +1283,87 @@ mod tests {
             got_c.ends_with(b"content of /for-c.html"),
             "клиент C получил чужой/пустой ответ: {got_c:?}"
         );
+    }
+
+    /// Гигиена M4 ч.4: адаптивный ретрансли-таймаут (RTT-выборка по ACK, рост при
+    /// потерях, потолок RETX_MAX) и TTL-чистка частично собранных HTTP-сообщений.
+    #[test]
+    fn adaptive_retx_and_partial_ttl() {
+        let da = Daemon::new(MeshNode::from_identity(ia()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        let db = Daemon::new(MeshNode::from_identity(ib()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        let addr_a = da.carrier.local_addr().unwrap();
+        let addr_b = db.carrier.local_addr().unwrap();
+        let (mut da, mut db) = handshake_pair(da, db);
+        da.establish_out(db.node.id, addr_b, db.issue_tunnel_cap().unwrap(), 10_000_000);
+        db.establish_out(da.node.id, addr_a, da.issue_tunnel_cap().unwrap(), 10_000_000);
+        da.peer_session(db.node.id, addr_b);
+        db.peer_session(da.node.id, addr_a);
+
+        let mut tun_b = FakeTun::new();
+        let mut tun_dummy = FakeTun::new();
+        let mut cat_b = RealCatalog::new();
+        cat_b.register(ia().ed_pub_bytes(), ia().x_pub.to_bytes(), "a");
+        let mut cat_a = RealCatalog::new();
+        cat_a.register(ib().ed_pub_bytes(), ib().x_pub.to_bytes(), "b");
+
+        // --- адаптация по RTT: ACK с первой попытки → таймаут = 4×srtt
+        da.adaptive_retx = true;
+        da.push_ip(&ip_pkt(1)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && tun_b.delivered.is_empty() {
+            if let Some((pkt, from)) = db.carrier.try_recv() {
+                let _ = db.handle_datagram(&pkt, from, &mut tun_b, &mut cat_b, &ib(), false);
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        db.clock_ms = 100;
+        db.tick().unwrap(); // ACK уходит
+        da.clock_ms = 200;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && da.unacked_len() > 0 {
+            if let Some((pkt, from)) = da.carrier.try_recv() {
+                let _ = da.handle_datagram(&pkt, from, &mut tun_dummy, &mut cat_a, &ia(), false);
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        // rtt-выборка 200 мс → srtt 200 → таймаут 800
+        assert_eq!(da.retx_timeout_ms, 800);
+
+        // --- рост при потерях: ACK не уходим (B не тикает), ретрансмиты удваивают
+        da.push_ip(&ip_pkt(2)).unwrap();
+        da.clock_ms = 1000; // 1000-200 ≥ 800 → ретрансмит №1
+        assert_eq!(da.tick().unwrap(), 1);
+        assert_eq!(da.retx_timeout_ms, 1600);
+        da.clock_ms = 2600; // 2600-1000 ≥ 1600 → ретрансмит №2
+        assert_eq!(da.tick().unwrap(), 1);
+        assert_eq!(da.retx_timeout_ms, RETX_MAX_MS); // 3200 → потолок 2000
+
+        // --- TTL: зависшая сборка (чанк 0 из 2) вычищается тиком
+        let capl = Capsule {
+            schema_id: SCHEMA_HTTP,
+            seq: 3, // после seq 1..2 (два push_ip) — иначе replay-отброс
+            ttl_ms: 1000,
+            cap: db.issue_tunnel_cap().unwrap(),
+            payload: {
+                let mut p = Vec::new();
+                p.push(HTTP_RESP);
+                p.extend_from_slice(&5u64.to_be_bytes()); // req_id=5
+                p.extend_from_slice(&0u16.to_be_bytes()); // chunk 0
+                p.extend_from_slice(&2u16.to_be_bytes()); // из 2
+                p.extend_from_slice(b"hello");
+                p
+            },
+        };
+        let mut msg = vec![MSG_DATA];
+        msg.extend_from_slice(&encode(&capl));
+        let pkt = da.node.send_secured(db.node.id, &msg).unwrap();
+        db.handle_datagram(&pkt, addr_b, &mut tun_dummy, &mut cat_b, &ib(), false).unwrap();
+        assert_eq!(db.partial_len(), 1);
+        db.clock_ms = 100 + HTTP_PARTIAL_TTL_MS + 1;
+        db.tick().unwrap();
+        assert_eq!(db.partial_len(), 0);
     }
 
     /// Повторная установка туннеля для того же пира не сбрасывает seq (иначе приём

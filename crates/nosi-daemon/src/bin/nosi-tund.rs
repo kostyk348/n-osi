@@ -108,7 +108,9 @@ mod linux {
             bind
         );
 
-        let daemon = Arc::new(Mutex::new(Daemon::new(node, Box::new(carrier))));
+        let mut daemon_inner = Daemon::new(node, Box::new(carrier));
+        daemon_inner.adaptive_retx = true; // таймаут ретрансмита подстраивается под RTT
+        let daemon = Arc::new(Mutex::new(daemon_inner));
 
         // Поток TUN → капсулы: ЧИТАЮЩИЙ хэндл (dup fd) владеется потоком —
         // блокирующий read не держит общий мьютекс (иначе main↔TUN дедлок).
