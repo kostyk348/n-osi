@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>N-OSI — 5-уровневый стек нового интернета</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --border: #30363d;
+    --fg: #e6edf3; --muted: #9198a1; --accent: #2f81f7; --ok: #3fb950;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--fg); font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; max-width: 960px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 1.9rem; letter-spacing: -0.02em; margin-bottom: 6px; }
+  .sub { color: var(--muted); margin-bottom: 20px; }
+  h2 { font-size: 1.15rem; margin: 30px 0 10px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+  table { width: 100%; border-collapse: collapse; margin: 8px 0 14px; font-size: 0.92rem; }
+  th, td { border: 1px solid var(--border); padding: 7px 10px; text-align: left; vertical-align: top; }
+  th { background: var(--panel); font-weight: 600; }
+  code { font-family: ui-monospace, Consolas, monospace; font-size: 0.88em; background: var(--panel); border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; }
+  pre { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 12px 14px; overflow-x: auto; font-size: 0.85rem; line-height: 1.5; margin: 10px 0 16px; }
+  pre code { background: none; border: none; padding: 0; }
+  .badge { display: inline-block; background: var(--panel); border: 1px solid var(--border); border-radius: 999px; padding: 2px 12px; font-size: 0.8rem; color: var(--muted); margin-right: 6px; margin-bottom: 6px; }
+  .ok { color: var(--ok); font-weight: 600; }
+  .wip { color: #d29922; font-weight: 600; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .en { margin-top: 40px; border-top: 2px solid var(--border); padding-top: 16px; color: var(--muted); font-size: 0.9rem; }
+  .en a { color: var(--accent); }
+  footer { margin-top: 36px; color: var(--muted); font-size: 0.8rem; border-top: 1px solid var(--border); padding-top: 12px; }
+</style>
+</head>
+<body>
+
+<h1>N-OSI — Network-Object / NeWS OSI</h1>
+<p class="sub">Пятиуровневый стек как строгая замена эталонной модели OSI и IP-стека: идентичность и целостность снизу вверх, мобильный интерфейс сверху в песочнице.</p>
+<p>
+  <span class="badge">CI: ubuntu + windows + TUN под root ✅</span>
+  <span class="badge">47 тестов</span>
+  <span class="badge">68 нс/капсула</span>
+  <span class="badge">AGPL-3.0</span>
+  <a class="badge" href="https://github.com/kostyk348/n-osi">GitHub: kostyk348/n-osi</a>
+</p>
+
+<h2>Пять уровней — по одному проверяемому инварианту</h2>
+<table>
+  <tr><th>Уровень</th><th>Название</th><th>Инвариант: чего не может случиться</th></tr>
+  <tr><td>L1</td><td>Physical &amp; Guarded Link</td><td>битый кадр не попадает в память узла</td></tr>
+  <tr><td>L2</td><td>Crypto-Identity &amp; Credit Mesh</td><td>нельзя отправить анонимно, подменить адрес или залить сверх кредитов</td></tr>
+  <tr><td>L3</td><td>Capability &amp; Causal State Bus</td><td>нельзя действовать без Capability и нельзя проиграть старую капсулу</td></tr>
+  <tr><td>L4</td><td>Deterministic Compute &amp; Policy</td><td>вычисление не выходит за бюджет и не нарушает интерлоки</td></tr>
+  <tr><td>L5</td><td>NeWS Spatial &amp; Reactive Surface</td><td>код интерфейса не трогает сеть/диск — только сцена и события</td></tr>
+</table>
+
+<h2>Криптография — настоящая, не скелетная</h2>
+<table>
+  <tr><th>Что</th><th>Как</th></tr>
+  <tr><td>Адрес узла</td><td><code>sha256(Ed25519_pub)[0..8]</code> — спуфинг требует приватного ключа</td></tr>
+  <tr><td>Хэндшейк</td><td>HELLO/ACCEPT подписаны Ed25519, ключи закреплены в каталоге (pin)</td></tr>
+  <tr><td>Сессия</td><td>X25519 → два ключа направлений, ChaCha20-Poly1305, счётчик nonce</td></tr>
+  <tr><td>Права</td><td>Capability = подпись владельца ресурса над (ресурс, операция, uses, ttl); сожжённое право не воскресает</td></tr>
+  <tr><td>Replay</td><td>seq строго монотонный по потоку</td></tr>
+</table>
+
+<h2>Транспорт: N-OSI поверх обычного интернета</h2>
+<p>UDP-карриер: одна датаграмма = один L2-конверт. Стандартный интернет и IP-стек
+не трогаются — это overlay. TUN-адаптер Linux (<code>nosi0</code>) — виртуальная
+сетевая карта; маршруты на неё ведёт владелец узла.</p>
+<pre><code>трафик приложений → TUN (nosi0) → капсулы N-OSI → UDP → интернет → другой узел
+                                          ↑ E2E: ChaCha20-Poly1305 по X25519-сессии
+                                          ↑ потокоуправление: байтовые кредиты</code></pre>
+карриера, ретрансмиссий — вехи M3 ч.2 / M4 / M5.</p>
+
+<h2>Статус вех</h2>
+<table>
+  <tr><th>Веха</th><th>Состояние</th></tr>
+  <tr><td>M0 скелет, инварианты всех уровней</td><td class="ok">готово</td></tr>
+  <tr><td>M1 bootstrap: каталог пиров, хэндшейк, кредиты</td><td class="ok">готово</td></tr>
+  <tr><td>M2 крипта: Ed25519 + X25519 + ChaCha20-Poly1305 + подписанные Capability</td><td class="ok">готово</td></tr>
+  <tr><td>M3 ч.1 UDP-карриер + TUN + CI</td><td class="ok">готово</td></tr>
+  <tr><td>M3 ч.2 демон-склейка: цикл TUN ↔ капсулы ↔ карриер</td><td class="wip">в работе</td></tr>
+  <tr><td>M4 HTTP-мост: сайты из браузера</td><td>план</td></tr>
+</table>
+
+<h2>Проверка живьём</h2>
+<pre><code>cargo test --workspace        # 47 тестов, CI: ubuntu + windows
+cargo run -p nosi-node        # трасса: клик → капсула 127 Б → конверт 159 Б → кадр 176 Б → running=true
+cargo test --release -p nosi-l3-capsule -- --ignored --nocapture   # 68 нс/капсула (127 Б)</code></pre>
+<p>TUN bring-up проверяется в CI-задаче под root: интерфейс <code>nosi0</code>
+реально создаётся через ioctl <code>TUNSETIFF</code> на ubuntu-раннере.</p>
+
+<div class="en">
+  <h2>English</h2>
+  <p>N-OSI is a 5-layer replacement architecture for the OSI model and the IP
+  stack: Ed25519 identity at L2, owner-signed capabilities with replay
+  protection at L3, deterministic compute with hard interlocks at L4, and a
+  sandboxed NeWS-style reactive surface at L5. M3 ships a UDP carrier (N-OSI
+  over the plain internet) and a Linux TUN adapter — building blocks of a
+  License: <a href="https://github.com/kostyk348/n-osi/blob/master/LICENSE">AGPL-3.0-or-later</a>.</p>
+</div>
+
+<footer>N-OSI v0.3 · обновлено 30.11.2026 · <a href="https://github.com/kostyk348/n-osi">репозиторий</a> · полное решение — <a href="https://github.com/kostyk348/n-osi/blob/master/SOLUTION.md">SOLUTION.md</a></footer>
+
+</body>
+</html>

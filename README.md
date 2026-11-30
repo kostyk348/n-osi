@@ -1,9 +1,13 @@
 # N-OSI — Network-Object / NeWS OSI
 
+[![CI](https://github.com/kostyk348/n-osi/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/n-osi/actions/workflows/ci.yml)
+
 Пятиуровневый стек, спроектированный как альтернатива эталонной модели OSI и
 текущему IP-стеку: идентичность и целостность идут **снизу вверх**, мобильный
 интерфейс (NeWS) живёт наверху в жёсткой песочнице. Не «доработка 7 уровней»,
 а строгая модель с проверяемым инвариантом на каждом уровне.
+
+**Живой сайт: https://kostyk348.github.io/n-osi/**
 
 | Уровень | Название | Инвариант (чего не может случиться) |
 |---|---|---|
@@ -13,24 +17,48 @@
 | L4 | Deterministic Compute & Policy | вычисление не выходит за бюджет и не нарушает интерлоки |
 | L5 | NeWS Spatial & Reactive Surface | код интерфейса не трогает сеть/диск — только сцена и типизированные события |
 
-## Что в репозитории
+## Состав репозитория (8 крейтов, ноль внешних зависимостей в ядре)
 
-* `SOLUTION.md` — полное техническое решение: требования с проверяемостью,
-  9 конфликтов с ценой каждого, wire-форматы, O-оценки, план вех M0–M5.
-* `crates/nosi-l1-link` … `nosi-l5-surface` — по крейту на уровень, ноль внешних зависимостей.
-* `crates/nosi-node` — демо полного пути «кнопка Пуск» + 8 интеграционных тестов.
+| Крейт | Уровень | Что внутри |
+|---|---|---|
+| `nosi-l1-link` | L1 | Frame (CRC32, magic, flags), GuardedLink: oversize/jabber/zero-trust |
+| `nosi-l2-mesh` | L2 | Ed25519-идентичность (`id = sha256(pub)`), X25519-сессии, ChaCha20-Poly1305, кредиты, хэндшейк v2 с pin-каталогом |
+| `nosi-l3-capsule` | L3 | State Capsule v2 (124-байтный заголовок), **подписанные Capability** (владелец ресурса), ReplayGuard |
+| `nosi-l4-compute` | L4 | декларативные правила, интерлоки fail-closed, watchdog, журнал + state_hash |
+| `nosi-l5-surface` | L5 | микро-ВМ (8 опкодов, топливо, стек ≤16), SoA-сцена, дельты по 10 байт |
+| `nosi-carrier` | транспорт | **UDP-карриер**: N-OSI поверх обычного интернета (одна датаграмма = один L2-конверт) |
+| `nosi-tun` | адаптер | **TUN Linux**: виртуальный интерфейс `nosi0` (ioctl TUNSETIFF), IP-стек не трогается |
+| `nosi-node` | демо | полный путь «кнопка Пуск» + интеграционные тесты |
+
+## Быстрый старт
 
 ```bash
-cargo test --workspace        # 33 теста — все инварианты уровней
+cargo test --workspace        # 47 тестов — все инварианты уровней
 cargo run -p nosi-node        # трасса L5→L3→L2→L1→L3→L4→L5 с числами
-cargo test --release -p nosi-l3-capsule -- --ignored --nocapture   # бенч: 96 нс/капсула
+cargo test --release -p nosi-l3-capsule -- --ignored --nocapture   # бенч: 68 нс/капсула
 ```
 
-## Статус: M0 (скелет, инварианты проверены)
+CI гоняет тесты на ubuntu и windows, плюс отдельная задача под root создаёт
+реальный TUN-интерфейс `nosi0` на ubuntu-раннере (ioctl TUNSETIFF — проверено
+живьём, не заглушка).
 
-Криптография в скелете — честный **стаб** (`DemoAead`, XOR+FNV, помечен в коде);
-реальная крипта (Ed25519/X25519/ChaCha20-Poly1305) подключается трейтом `Aead`
-в вехе M2 без изменения API. Полный план — в `SOLUTION.md`, §7.
+## Статус вех
+
+| Веха | Состояние |
+|---|---|
+| M0 скелет, инварианты | ✅ |
+| M1 bootstrap: каталог пиров, хэндшейк, кредиты | ✅ |
+| M2 крипта: Ed25519 + X25519 + ChaCha20-Poly1305, подписанные Capability | ✅ |
+| M3 ч.1 UDP-карриер + TUN-адаптер + CI | ✅ |
+| M3 ч.2 демон-склейка: цикл TUN ↔ капсулы ↔ карриер | 🔧 в работе |
+| M4 HTTP-мост: сайты из обычного браузера | план |
+
+
+Архитектура уже та самая: трафик приложений заходит в TUN как IP-пакеты →
+N-OSI заворачивает их в шифрованные капсулы → гонит поверх UDP через обычный
+интернет. E2E-шифрование по построению, управление потоком кредитами (без
+bufferbloat, без SYN-флуда). Честные отличия от Hysteria2 на сегодня: нет
+этого достаточно после склейки демона.
 
 ## Ответ на главный вопрос ТЗ
 
@@ -49,9 +77,9 @@ AGPL-3.0-or-later. Код открыт, включая сетевые/SaaS-ра�
 ## English (short)
 
 N-OSI is a 5-layer stack designed as a strict replacement for the classic OSI
-model and the IP stack: cryptographic identity and credit-based flow control at
-L2, capability-based security with replay protection at L3, deterministic
-compute with hard interlocks at L4, and a sandboxed NeWS-style reactive surface
-at L5. Every layer invariant is enforced by a test (33 tests, zero external
-dependencies). See `SOLUTION.md` for the full engineering rationale, conflict
-table, wire formats, and roadmap. License: AGPL-3.0-or-later.
+model and the IP stack: Ed25519 cryptographic identity and credit-based flow
+control at L2, owner-signed capabilities with replay protection at L3,
+deterministic compute with hard interlocks at L4, and a sandboxed NeWS-style
+reactive surface at L5. M3 ships a UDP carrier (N-OSI over the plain internet)
+transport. Every layer invariant is enforced by a test (47 tests, CI on
+ubuntu/windows + root TUN bring-up). License: AGPL-3.0-or-later.
