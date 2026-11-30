@@ -111,7 +111,7 @@ mod linux {
             bind
         );
 
-        let daemon = Arc::new(Mutex::new(Daemon::new(node, carrier)));
+        let daemon = Arc::new(Mutex::new(Daemon::new(node, Box::new(carrier))));
 
         // Поток TUN → капсулы: ЧИТАЮЩИЙ хэндл (dup fd) владеется потоком —
         // блокирующий read не держит общий мьютекс (иначе main↔TUN дедлок).

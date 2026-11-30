@@ -6,3 +6,4 @@ license = "AGPL-3.0-or-later"
 
 [dependencies]
 nosi-l2-mesh = { path = "../nosi-l2-mesh" }
+socket2 = "0.5"

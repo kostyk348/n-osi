@@ -14,7 +14,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use nosi_carrier::UdpCarrier;
+use nosi_carrier::{CarrierPort, UdpCarrier};
 use nosi_l2_mesh::{CreditLedger, HandshakeErr, MeshErr, MeshNode, NodeId};
 use nosi_l3_capsule::*;
 
@@ -24,6 +24,8 @@ pub use nosi_l3_capsule::{HTTP_MIN_LEN, IP_MIN_LEN, OP_TUN_SEND, SCHEMA_HTTP, SC
 pub const HTTP_REQ: u8 = 1;
 /// HTTP-мост: вид сообщения — ответ.
 pub const HTTP_RESP: u8 = 2;
+/// Размер HTTP-чанка (payload капсулы ≤ 65535, оставляем запас).
+pub const HTTP_CHUNK: usize = 60_000;
 
 /// Минимальный HTTP-запрос GET (мост MVP поддерживает только GET).
 pub fn http_get_request(path: &str) -> Vec<u8> {
@@ -188,7 +190,7 @@ pub struct Tunnel {
 
 pub struct Daemon {
     pub node: MeshNode,
-    pub carrier: UdpCarrier,
+    pub carrier: Box<dyn CarrierPort>,
     /// Реестр прав входящих: ресурс (мой) → я сам (владелец).
     caps_in: CapabilityStore,
     replay_in: ReplayGuard,
@@ -214,10 +216,12 @@ pub struct Daemon {
     http_req_in: std::collections::VecDeque<(u64, Vec<u8>)>,
     /// Входящие HTTP-ответы моста (клиентская сторона).
     http_resp_in: std::collections::VecDeque<(u64, Vec<u8>)>,
+    /// Частично собранные HTTP-сообщения (чанки): (kind, id) → (total, части).
+    http_partial: std::collections::HashMap<(u8, u64), (usize, std::collections::HashMap<u16, Vec<u8>>)>,
 }
 
 impl Daemon {
-    pub fn new(node: MeshNode, carrier: UdpCarrier) -> Self {
+    pub fn new(node: MeshNode, carrier: Box<dyn CarrierPort>) -> Self {
         let mut caps_in = CapabilityStore::new();
         let ed_pub = node
             .identity
@@ -242,6 +246,7 @@ impl Daemon {
             loss_dropped: 0,
             http_req_in: Default::default(),
             http_resp_in: Default::default(),
+            http_partial: Default::default(),
         }
     }
 
@@ -355,12 +360,19 @@ impl Daemon {
     }
 
     /// HTTP-мост: запрос или ответ через туннель (тот же путь прав/кредитов/ретрансмиссий).
+    /// Данные > 60 КБ режутся на чанки: [kind][req_id][chunk_idx u16][total u16][байты].
     pub fn send_http(&mut self, kind: u8, req_id: u64, data: &[u8]) -> Result<(), DaemonErr> {
-        let mut payload = Vec::with_capacity(HTTP_MIN_LEN + data.len());
-        payload.push(kind);
-        payload.extend_from_slice(&req_id.to_be_bytes());
-        payload.extend_from_slice(data);
-        self.send_capsule(SCHEMA_HTTP, payload)
+        let total = data.len().div_ceil(HTTP_CHUNK).max(1) as u16;
+        for (i, chunk) in data.chunks(HTTP_CHUNK).enumerate() {
+            let mut payload = Vec::with_capacity(HTTP_MIN_LEN + chunk.len());
+            payload.push(kind);
+            payload.extend_from_slice(&req_id.to_be_bytes());
+            payload.extend_from_slice(&(i as u16).to_be_bytes());
+            payload.extend_from_slice(&total.to_be_bytes());
+            payload.extend_from_slice(chunk);
+            self.send_capsule(SCHEMA_HTTP, payload)?;
+        }
+        Ok(())
     }
 
     /// Серверная сторона моста: забрать входящий HTTP-запрос.
@@ -471,14 +483,31 @@ impl Daemon {
                 match capl.schema_id {
                     SCHEMA_TUN_PKT => tun.write_in(&capl.payload),
                     SCHEMA_HTTP => {
-                        // [kind u8][req_id u64][данные]
+                        // [kind u8][req_id u64][chunk_idx u16][total u16][байты]
                         let kind = capl.payload[0];
                         let id = u64::from_be_bytes(capl.payload[1..9].try_into().unwrap());
-                        let data = capl.payload[9..].to_vec();
-                        match kind {
-                            HTTP_REQ => self.http_req_in.push_back((id, data)),
-                            HTTP_RESP => self.http_resp_in.push_back((id, data)),
-                            _ => return Err(DaemonErr::BadMsg),
+                        let idx = u16::from_be_bytes(capl.payload[9..11].try_into().unwrap()) as usize;
+                        let total = u16::from_be_bytes(capl.payload[11..13].try_into().unwrap()) as usize;
+                        let data = capl.payload[13..].to_vec();
+                        let slot = self
+                            .http_partial
+                            .entry((kind, id))
+                            .or_insert((total, std::collections::HashMap::new()));
+                        if total != slot.0 {
+                            return Err(DaemonErr::BadMsg); // разные total у одного id
+                        }
+                        slot.1.insert(idx as u16, data);
+                        if slot.1.len() == total {
+                            let (_, parts) = self.http_partial.remove(&(kind, id)).unwrap();
+                            let mut full = Vec::new();
+                            for i in 0..total as u16 {
+                                full.extend_from_slice(parts.get(&i).ok_or(DaemonErr::BadMsg)?);
+                            }
+                            match kind {
+                                HTTP_REQ => self.http_req_in.push_back((id, full)),
+                                HTTP_RESP => self.http_resp_in.push_back((id, full)),
+                                _ => return Err(DaemonErr::BadMsg),
+                            }
                         }
                     }
                     _ => return Err(DaemonErr::Capsule(CapsuleErr::UnknownSchema)),
@@ -705,8 +734,8 @@ mod tests {
     /// и обратный IP-пакет B → A.
     #[test]
     fn tun_loop_roundtrip_over_udp_loopback() {
-        let da = Daemon::new(MeshNode::from_identity(ia()), UdpCarrier::bind("127.0.0.1:0").unwrap());
-        let db = Daemon::new(MeshNode::from_identity(ib()), UdpCarrier::bind("127.0.0.1:0").unwrap());
+        let da = Daemon::new(MeshNode::from_identity(ia()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        let db = Daemon::new(MeshNode::from_identity(ib()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
         let addr_a = da.carrier.local_addr().unwrap();
         let addr_b = db.carrier.local_addr().unwrap();
         let (mut da, mut db) = handshake_pair(da, db);
@@ -750,8 +779,8 @@ mod tests {
     /// дубликат ретрансмита отбрасывается replay-защитой приёмника.
     #[test]
     fn retx_and_credit_refund_on_ack() {
-        let da = Daemon::new(MeshNode::from_identity(ia()), UdpCarrier::bind("127.0.0.1:0").unwrap());
-        let db = Daemon::new(MeshNode::from_identity(ib()), UdpCarrier::bind("127.0.0.1:0").unwrap());
+        let da = Daemon::new(MeshNode::from_identity(ia()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        let db = Daemon::new(MeshNode::from_identity(ib()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
         let addr_a = da.carrier.local_addr().unwrap();
         let addr_b = db.carrier.local_addr().unwrap();
         let (mut da, mut db) = handshake_pair(da, db);
@@ -828,8 +857,8 @@ mod tests {
     /// тот же путь прав/кредитов/ретрансмиссий, что у IP-пакетов.
     #[test]
     fn http_roundtrip_over_udp_loopback() {
-        let da = Daemon::new(MeshNode::from_identity(ia()), UdpCarrier::bind("127.0.0.1:0").unwrap());
-        let db = Daemon::new(MeshNode::from_identity(ib()), UdpCarrier::bind("127.0.0.1:0").unwrap());
+        let da = Daemon::new(MeshNode::from_identity(ia()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        let db = Daemon::new(MeshNode::from_identity(ib()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
         let addr_a = da.carrier.local_addr().unwrap();
         let addr_b = db.carrier.local_addr().unwrap();
         let (mut da, mut db) = handshake_pair(da, db);
@@ -910,8 +939,8 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         std::fs::write(tmp.join("index.html"), b"nosi-bridge-e2e-marker").unwrap();
 
-        let da = Daemon::new(MeshNode::from_identity(ia()), UdpCarrier::bind("127.0.0.1:0").unwrap());
-        let db = Daemon::new(MeshNode::from_identity(ib()), UdpCarrier::bind("127.0.0.1:0").unwrap());
+        let da = Daemon::new(MeshNode::from_identity(ia()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        let db = Daemon::new(MeshNode::from_identity(ib()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
         let addr_a = da.carrier.local_addr().unwrap();
         let addr_b = db.carrier.local_addr().unwrap();
         let (mut da, mut db) = handshake_pair(da, db);
@@ -976,11 +1005,139 @@ mod tests {
         assert!(r.ends_with(b"hi"));
     }
 
+    /// Симуляция канала с 30% потерь (детерминированный LCG): ретрансмиссии
+    /// дотаскивают пакеты; каждая капсула либо доставлена, либо учтена в дропах.
+    #[test]
+    fn loss_30_percent_survives_with_retx() {
+        use nosi_carrier::LossyCarrier;
+        let da = Daemon::new(
+            MeshNode::from_identity(ia()),
+            Box::new(LossyCarrier::new(UdpCarrier::bind("127.0.0.1:0").unwrap(), 30, 7)),
+        );
+        let db = Daemon::new(MeshNode::from_identity(ib()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        let addr_a = da.carrier.local_addr().unwrap();
+        let addr_b = db.carrier.local_addr().unwrap();
+        let (mut da, mut db) = handshake_pair(da, db);
+        da.establish_out(db.node.id, addr_b, db.issue_tunnel_cap().unwrap(), 10_000_000);
+        da.peer_session(db.node.id, addr_b);
+        db.peer_session(da.node.id, addr_a); // ACK от B идут на настоящий адрес A
+        da.retx_timeout_ms = 150; // ретрансмит через 3 тика по 50 мс
+
+        let mut tun_b = FakeTun::new();
+        let mut cat_b = RealCatalog::new();
+        cat_b.register(ia().ed_pub_bytes(), ia().x_pub.to_bytes(), "a");
+        let mut tun_dummy = FakeTun::new();
+        let mut cat_dummy = RealCatalog::new();
+
+        // 30 пакетов, каждому — уникальный fill
+        let n = 30;
+        for i in 0..n as u8 {
+            da.push_ip(&ip_pkt(i)).unwrap();
+        }
+        // цикл: часы шагают по 50 мс с реальной паузой 30 мс — B успевает ACK-ить
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut a_acks = 0u32;
+        let mut a_rx = 0u32;
+        loop {
+            da.clock_ms += 50;
+            da.tick().unwrap();
+            // A: входящие ACK (возврат кредитов, снятие с ретрансмиссии)
+            loop {
+                match da.carrier.try_recv() {
+                    Some((pkt, from)) => {
+                        a_rx += 1;
+                        match da.handle_datagram(&pkt, from, &mut tun_dummy, &mut cat_dummy, &ia(), false) {
+                            Ok(Handle::Ack) => a_acks += 1,
+                            Ok(_) => {}
+                            Err(e) => eprintln!("[dbg loss] A err: {e}"),
+                        }
+                    }
+                    None => break,
+                }
+            }
+            // B: входящие данные + пакетный ACK
+            loop {
+                match db.carrier.try_recv() {
+                    Some((pkt, from)) => {
+                        let _ = db.handle_datagram(&pkt, from, &mut tun_b, &mut cat_b, &ib(), false);
+                    }
+                    None => break,
+                }
+            }
+            db.clock_ms += 50;
+            db.tick().unwrap();
+            if da.unacked_len() == 0 || Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        // каждая капсула либо доставлена, либо брошена после исчерпания ретрансмиссий
+        // каждая капсула либо доставлена, либо брошена после исчерпания ретрансмиссий
+        let delivered = tun_b.delivered.len();
+        let fills: Vec<u8> = tun_b.delivered.iter().map(|p| p[20]).collect();
+        eprintln!(
+            "[dbg loss] delivered={} loss_dropped={} unacked={} a_rx={} a_acks={} fills={:?}",
+            delivered,
+            da.loss_dropped,
+            da.unacked_len(),
+            a_rx,
+            a_acks,
+            fills
+        );
+        assert_eq!(delivered as u64 + da.loss_dropped, n as u64);
+        // при 30% потерь и 4 попытках ретрансмиссии доставляется подавляющее большинство
+        assert!(
+            delivered >= 27,
+            "доставлено {delivered} из {n} — ретрансмиссии не справились"
+        );
+    }
+
+    /// Чанкинг: ответ 200 КБ режется на части и собирается приёмником целиком.
+    #[test]
+    fn http_chunked_response_roundtrip() {
+        let da = Daemon::new(MeshNode::from_identity(ia()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        let db = Daemon::new(MeshNode::from_identity(ib()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        let addr_a = da.carrier.local_addr().unwrap();
+        let addr_b = db.carrier.local_addr().unwrap();
+        let (mut da, mut db) = handshake_pair(da, db);
+        da.establish_out(db.node.id, addr_b, db.issue_tunnel_cap().unwrap(), 50_000_000);
+        db.establish_out(da.node.id, addr_a, da.issue_tunnel_cap().unwrap(), 50_000_000);
+        da.peer_session(db.node.id, addr_b);
+        db.peer_session(da.node.id, addr_a);
+
+        let mut cat_a = RealCatalog::new();
+        cat_a.register(ib().ed_pub_bytes(), ib().x_pub.to_bytes(), "b");
+        let mut cat_b = RealCatalog::new();
+        cat_b.register(ia().ed_pub_bytes(), ia().x_pub.to_bytes(), "a");
+        let mut tun_dummy = FakeTun::new();
+
+        // ответ 200 КБ (больше лимита payload капсулы)
+        let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let resp = http_response("200 OK", &body);
+        db.send_http(HTTP_RESP, 7, &resp).unwrap();
+
+        // клиент собирает все чанки в исходный ответ
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut got = None;
+        while Instant::now() < deadline && got.is_none() {
+            if let Some((pkt, from)) = da.carrier.try_recv() {
+                let _ = da.handle_datagram(&pkt, from, &mut tun_dummy, &mut cat_a, &ia(), false);
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if let Some((id, r)) = da.take_http_resp() {
+                assert_eq!(id, 7);
+                got = Some(r);
+            }
+        }
+        assert_eq!(got.unwrap(), resp);
+    }
+
     /// Повторная установка туннеля для того же пира не сбрасывает seq (иначе приём
     /// после re-establish ловил бы ложный replay).
     #[test]
     fn re_establish_keeps_seq() {
-        let da = Daemon::new(MeshNode::from_identity(ia()), UdpCarrier::bind("127.0.0.1:0").unwrap());
+        let da = Daemon::new(MeshNode::from_identity(ia()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
         let mut da = da;
         let cap = da.issue_tunnel_cap().unwrap();
         let addr = "127.0.0.1:9".parse().unwrap();
@@ -992,7 +1149,7 @@ mod tests {
 
     #[test]
     fn cap_wire_roundtrip() {
-        let c = Daemon::new(MeshNode::from_identity(ia()), UdpCarrier::bind("127.0.0.1:0").unwrap())
+        let c = Daemon::new(MeshNode::from_identity(ia()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()))
             .issue_tunnel_cap()
             .unwrap();
         assert_eq!(decode_cap(&encode_cap(&c)).unwrap(), c);
@@ -1003,7 +1160,7 @@ mod tests {
     fn no_tunnel_no_send() {
         let mut da = Daemon::new(
             MeshNode::from_identity(Identity::generate()),
-            UdpCarrier::bind("127.0.0.1:0").unwrap(),
+            Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()),
         );
         assert_eq!(da.push_ip(&ip_pkt(1)), Err(DaemonErr::NoTunnel));
         assert_eq!(
@@ -1015,8 +1172,8 @@ mod tests {
 
     #[test]
     fn unknown_datagram_tag_rejected_and_cap_works() {
-        let da = Daemon::new(MeshNode::from_identity(ia()), UdpCarrier::bind("127.0.0.1:0").unwrap());
-        let db = Daemon::new(MeshNode::from_identity(ib()), UdpCarrier::bind("127.0.0.1:0").unwrap());
+        let da = Daemon::new(MeshNode::from_identity(ia()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        let db = Daemon::new(MeshNode::from_identity(ib()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
         let (mut da, mut db) = handshake_pair(da, db);
         let mut tun_b = FakeTun::new();
         let mut cat_b = RealCatalog::new();

@@ -11,6 +11,64 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::net::UdpSocket;
 
+/// Порт носителя: то, чем пользуется демон (реальный UDP или обёртка с потерями для тестов).
+pub trait CarrierPort: Send {
+    fn send_to(&mut self, pkt: &[u8], to: SocketAddr) -> std::io::Result<usize>;
+    fn try_recv(&self) -> Option<(Vec<u8>, SocketAddr)>;
+    fn local_addr(&self) -> std::io::Result<SocketAddr>;
+}
+
+impl CarrierPort for UdpCarrier {
+    fn send_to(&mut self, pkt: &[u8], to: SocketAddr) -> std::io::Result<usize> {
+        UdpCarrier::send_to(self, pkt, to)
+    }
+    fn try_recv(&self) -> Option<(Vec<u8>, SocketAddr)> {
+        UdpCarrier::try_recv(self)
+    }
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        UdpCarrier::local_addr(self)
+    }
+}
+
+/// Обёртка с детерминированными потерями (LCG) — для симуляции плохого канала.
+pub struct LossyCarrier {
+    pub inner: UdpCarrier,
+    rate_num: u32,
+    rate_den: u32,
+    state: u64,
+}
+
+impl LossyCarrier {
+    /// percent = процент отброшенных отправок (0..=100), seed — фиксированный для повторяемости.
+    pub fn new(inner: UdpCarrier, percent: u32, seed: u64) -> Self {
+        Self { inner, rate_num: percent, rate_den: 100, state: seed | 1 }
+    }
+
+    fn drop_roll(&mut self) -> bool {
+        self.state = self
+            .state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.state >> 33) % (self.rate_den as u64) < (self.rate_num as u64)
+    }
+}
+
+impl CarrierPort for LossyCarrier {
+    fn send_to(&mut self, pkt: &[u8], to: SocketAddr) -> std::io::Result<usize> {
+        if self.drop_roll() {
+            Ok(pkt.len()) // потеряно «успешно» для отправителя
+        } else {
+            self.inner.send_to(pkt, to)
+        }
+    }
+    fn try_recv(&self) -> Option<(Vec<u8>, SocketAddr)> {
+        self.inner.try_recv()
+    }
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+}
+
 pub struct UdpCarrier {
     socket: UdpSocket,
     /// id пира → адрес (ручная таблица; discovery — M3.5)
@@ -19,9 +77,16 @@ pub struct UdpCarrier {
 
 impl UdpCarrier {
     /// Привязка к адресу; сокет неблокирующий — poll-модель без потоков.
+    /// Буферы сокета увеличены: крупные датаграммы (~60 КБ чанки) не должны
+    /// переполнять дефолтный rcvbuf и молча теряться.
     pub fn bind(addr: &str) -> std::io::Result<Self> {
         let socket = UdpSocket::bind(addr)?;
         socket.set_nonblocking(true)?;
+        // Буферы сокета увеличены: крупные датаграммы (~60 КБ чанки) не должны
+        // переполнять дефолтный rcvbuf (~64 КБ) и молча теряться.
+        let s2 = socket2::SockRef::from(&socket);
+        let _ = s2.set_recv_buffer_size(4 << 20);
+        let _ = s2.set_send_buffer_size(4 << 20);
         Ok(Self { socket, peers: HashMap::new() })
     }
 

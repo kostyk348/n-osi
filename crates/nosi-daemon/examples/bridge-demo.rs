@@ -16,11 +16,11 @@ fn main() {
 
     let da = Daemon::new(
         MeshNode::from_identity(Identity::from_seed([1u8; 32])),
-        UdpCarrier::bind("127.0.0.1:0").unwrap(),
+        Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()),
     );
     let db = Daemon::new(
         MeshNode::from_identity(Identity::from_seed([2u8; 32])),
-        UdpCarrier::bind("127.0.0.1:0").unwrap(),
+        Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()),
     );
     let addr_a = da.carrier.local_addr().unwrap();
     let addr_b = db.carrier.local_addr().unwrap();
