@@ -227,6 +227,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nosi-eth"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nosi-l1-link",
+ "nosi-l2-mesh",
+]
+
+[[package]]
 name = "nosi-l1-link"
 version = "0.1.0"
 

@@ -1,0 +1,13 @@
+[package]
+name = "nosi-eth"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0"
+description = "N-OSI L1 Medium: raw-Ethernet носитель (AF_PACKET, Linux) — LAN без IP-слоя"
+
+[dependencies]
+nosi-l1-link = { path = "../nosi-l1-link" }
+libc = "0.2"
+
+[dev-dependencies]
+nosi-l2-mesh = { path = "../nosi-l2-mesh" }

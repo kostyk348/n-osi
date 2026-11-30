@@ -28,6 +28,16 @@ jobs:
           TC="$(ls -d "$HOME"/.rustup/toolchains/*/bin | head -1)"
           sudo env "PATH=$TC:/usr/local/bin:/usr/bin:/bin" "$TC/cargo" test -p nosi-tun -- --ignored
 
+  eth-root:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: raw-Ethernet под root (CAP_NET_RAW) — AF_PACKET на живом интерфейсе
+        run: |
+          TC="$(ls -d "$HOME"/.rustup/toolchains/*/bin | head -1)"
+          sudo env "PATH=$TC:/usr/local/bin:/usr/bin:/bin" "$TC/cargo" test -p nosi-eth -- --ignored --nocapture
+
   tun-e2e:
     runs-on: ubuntu-latest
     steps:
