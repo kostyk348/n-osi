@@ -209,22 +209,30 @@ mod packet {
         if name.len() >= libc::IFNAMSIZ {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "имя интерфейса длинное"));
         }
-        req.ifr_name[..name.len()].copy_from_slice(name);
+        for (i, &b) in name.iter().enumerate() {
+            req.ifr_name[i] = b as libc::c_char;
+        }
         if libc::ioctl(fd, libc::SIOCGIFINDEX, &mut req) < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(req.ifr_ifru.ifru_ivalue)
+        Ok(req.ifr_ifru.ifru_ifindex)
     }
 
     unsafe fn hw_addr(fd: RawFd, iface: &str) -> io::Result<EthAddr> {
         let mut req: libc::ifreq = std::mem::zeroed();
         let name = iface.as_bytes();
-        req.ifr_name[..name.len()].copy_from_slice(name);
+        for (i, &b) in name.iter().enumerate() {
+            req.ifr_name[i] = b as libc::c_char;
+        }
         if libc::ioctl(fd, libc::SIOCGIFHWADDR, &mut req) < 0 {
             return Err(io::Error::last_os_error());
         }
-        // ARPHRD_ETHER = 1: MAC в ifru_hwaddr.sa_data
-        let mac: [u8; 6] = req.ifr_ifru.ifru_hwaddr.sa_data[..6].try_into().unwrap();
+        // ARPHRD_ETHER = 1: MAC в ifru_hwaddr.sa_data (байты там i8)
+        let sa_data = &req.ifr_ifru.ifru_hwaddr.sa_data;
+        let mut mac = [0u8; 6];
+        for (m, &b) in mac.iter_mut().zip(sa_data[..6].iter()) {
+            *m = b as u8;
+        }
         Ok(mac)
     }
 
