@@ -106,7 +106,8 @@ impl QueueEthEnd {
 }
 
 impl EthPort for QueueEthEnd {
-    fn send_to(&mut self, payload: &[u8], dst: EthAddr) -> std::io::Result<()> {
+    fn send_to(&mut self, payload: &[u8], _dst: EthAddr) -> std::io::Result<()> {
+        // очередь — прямой канал к пиру: dst игнорируется (как будто два конца шнура);
         // детерминированный LCG-дроп: (state >> 33) % den < num
         self.state = self.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         if self.loss_den > 1 && (self.state >> 33) % (self.loss_den as u64) < (self.loss_num as u64) {
@@ -145,7 +146,7 @@ pub fn set_queue_loss(e: &mut QueueEthEnd, num: u32, den: u32) {
 mod packet {
     use super::*;
     use std::io;
-    use std::os::unix::io::{AsRawFd, RawFd};
+    use std::os::unix::io::RawFd;
 
     /// AF_PACKET носитель: EtherType `ETHERTYPE_NOSI` на указанном интерфейсе.
     /// Outgoing-копии и свои кадры фильтруются (иначе узел ловит сам себя).
