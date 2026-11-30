@@ -24,4 +24,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: TUN bring-up под root (CAP_NET_ADMIN)
-        run: sudo -E env "PATH=$PATH" cargo test -p nosi-tun -- --ignored
+        run: |
+          TC="$(ls -d "$HOME"/.rustup/toolchains/*/bin | head -1)"
+          sudo env "PATH=$TC:/usr/local/bin:/usr/bin:/bin" "$TC/cargo" test -p nosi-tun -- --ignored
