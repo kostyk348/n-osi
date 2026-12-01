@@ -12,7 +12,7 @@ Cryptographic identity · owner‑signed capabilities · credit flow control · 
 ![transport](https://img.shields.io/badge/transport-UDP%20%C2%B7%20raw--Ethernet-ffb454)
 ![license](https://img.shields.io/badge/license-AGPL--3.0-ff5d6c)
 
-[Спецификация](docs/ARCHITECTURE.md) · [Решения (SOLUTION)](SOLUTION.md) · [English](README.en.md)
+[Спецификация](docs/ARCHITECTURE.md) · [Запуск на Linux](docs/LINUX.md) · [Решения (SOLUTION)](SOLUTION.md) · [English](README.en.md)
 
 </div>
 
@@ -114,6 +114,17 @@ ping 10.66.0.2     # каждый пакет: капсула + право + ChaC
 # на клиенте A:            --bridge 127.0.0.1:8080
 curl http://127.0.0.1:8080/    # GET-капсула → туннель → сервер → ответ
 ```
+
+### Один шаг: демо в network namespaces (кабель без единого IP)
+
+```bash
+sudo scripts/netns-demo.sh target/release/nosi-tund
+# IPv4-адресов на кабеле: сторона A = 0, сторона B = 0
+# 2 packets transmitted, 2 received; сайт "the cable has no IP"
+```
+
+Подробная инструкция (ноутбук, интернет через UDP, три машины с транзитом):
+**[docs/LINUX.md](docs/LINUX.md)**.
 
 ### LAN без IP (кабель / общий коммутатор)
 

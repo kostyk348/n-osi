@@ -64,6 +64,16 @@ jobs:
           pkill -f nosi-tund || true
           sudo ip link del nosiA || true
 
+  netns-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: e2e — два network namespace, кабель без единого IP
+        run: |
+          cargo build --release -p nosi-daemon
+          sudo bash scripts/netns-demo.sh target/release/nosi-tund
+
   tun-e2e:
     runs-on: ubuntu-latest
     steps:
