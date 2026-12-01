@@ -170,8 +170,8 @@ impl<'p> Vm<'p> {
 /// Граф сцены в DOP-раскладке (SoA): горячий путь — числовые дельты.
 pub struct SceneGraph {
     pub ids: Vec<u32>,
-    pub x: Vec<i16>,
-    pub y: Vec<i16>,
+    pub x: Vec<i64>,
+    pub y: Vec<i64>,
     pub binding: Vec<u32>,
     pub texts: Vec<String>,
 }
@@ -187,7 +187,7 @@ impl SceneGraph {
         }
     }
 
-    pub fn add(&mut self, id: u32, x: i16, y: i16, text: &str) -> usize {
+    pub fn add(&mut self, id: u32, x: i64, y: i64, text: &str) -> usize {
         self.ids.push(id);
         self.x.push(x);
         self.y.push(y);
@@ -202,12 +202,13 @@ impl SceneGraph {
         self.ids.iter().position(|&i| i == id)
     }
 
-    /// Дельта позиции: ровно 10 байт `[tag][id u32][FIELD_POS][x i16][y i16]`.
-    pub fn set_pos(&mut self, id: u32, x: i16, y: i16) -> Option<Vec<u8>> {
+    /// Дельта позиции: ровно 22 байта `[tag 1][id u32 4][FIELD_POS 1][x i64 8][y i64 8]`.
+    /// Мировые координаты 64-битные: холст не ограничен 32 км.
+    pub fn set_pos(&mut self, id: u32, x: i64, y: i64) -> Option<Vec<u8>> {
         let i = self.index_of(id)?;
         self.x[i] = x;
         self.y[i] = y;
-        let mut d = Vec::with_capacity(10);
+        let mut d = Vec::with_capacity(22);
         d.push(DELTA_TAG);
         d.extend_from_slice(&id.to_be_bytes());
         d.push(FIELD_POS);
@@ -246,11 +247,11 @@ impl SceneGraph {
         let i = self.index_of(id).ok_or("нет такого узла сцены")?;
         match field {
             FIELD_POS => {
-                if d.len() != 10 {
+                if d.len() != 22 {
                     return Err("дельта позиции не по схеме");
                 }
-                self.x[i] = i16::from_be_bytes(d[6..8].try_into().unwrap());
-                self.y[i] = i16::from_be_bytes(d[8..10].try_into().unwrap());
+                self.x[i] = i64::from_be_bytes(d[6..14].try_into().unwrap());
+                self.y[i] = i64::from_be_bytes(d[14..22].try_into().unwrap());
                 Ok(())
             }
             FIELD_TEXT => {
@@ -299,16 +300,16 @@ mod tests {
     }
 
     #[test]
-    fn pos_delta_is_10_bytes_and_symmetric() {
-        let mut src = SceneGraph::new();
-        src.add(1, 10, 20, "ПУСК");
-        let d = src.set_pos(1, 300, -4).unwrap();
-        assert_eq!(d.len(), 10);
-
-        let mut dst = SceneGraph::new();
-        dst.add(1, 10, 20, "ПУСК");
-        dst.apply_delta(&d).unwrap();
-        assert_eq!((dst.x[0], dst.y[0]), (300, -4));
+    fn pos_delta_is_22_bytes_and_symmetric() {
+        let mut s = SceneGraph::new();
+        s.add(7, 0, 0, "x");
+        let d = s.set_pos(7, -123_456_789, 987_654_321).unwrap();
+        // [tag 1][id 4][field 1][x i64 8][y i64 8] = 22 байта, мир 64-битный
+        assert_eq!(d.len(), 22);
+        let mut r = SceneGraph::new();
+        r.add(7, 0, 0, "x");
+        r.apply_delta(&d).unwrap();
+        assert_eq!((r.x[0], r.y[0]), (-123_456_789, 987_654_321));
     }
 
     #[test]
