@@ -1,32 +1,51 @@
-//! Носитель (carrier) — L2-пакеты N-OSI поверх UDP-датаграмм.
+//! Носитель (carrier) — L2-пакеты N-OSI поверх UDP-датаграмм или raw-Ethernet.
 //!
 //! Принцип dual-stack: N-OSI едет **внутри** обычного UDP — стандартный интернет
 //! и IP-стек не трогаются вообще. Одна датаграмма = один L2-конверт
 //! (`src_id | dst_id | nonce | ct||tag`). Хэндшейк и защищённые пакеты идут
 //! через один и тот же сокет.
 //!
-//! Таблица пиров пока ручная (`add_peer`); discovery по LAN — следующая веха.
+//! Носитель-агностицизм (M5): адрес пира — `PeerAddr` (UDP `SocketAddr` или
+//! ethernet MAC). Демон работает поверх любого носителя одинаково.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::net::UdpSocket;
 
-/// Порт носителя: то, чем пользуется демон (реальный UDP или обёртка с потерями для тестов).
+/// MAC-адрес ethernet-носителя.
+pub type MacAddr = [u8; 6];
+
+/// Адрес пира в терминах носителя.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PeerAddr {
+    /// UDP-карриер поверх IP (обычный интернет).
+    Udp(SocketAddr),
+    /// raw-Ethernet (LAN без IP-слоя).
+    Eth(MacAddr),
+}
+
+/// Порт носителя: то, чем пользуется демон (UDP, ethernet или обёртка с потерями).
 pub trait CarrierPort: Send {
-    fn send_to(&mut self, pkt: &[u8], to: SocketAddr) -> std::io::Result<usize>;
-    fn try_recv(&self) -> Option<(Vec<u8>, SocketAddr)>;
-    fn local_addr(&self) -> std::io::Result<SocketAddr>;
+    fn send_to(&mut self, pkt: &[u8], to: PeerAddr) -> std::io::Result<usize>;
+    fn try_recv(&mut self) -> Option<(Vec<u8>, PeerAddr)>;
+    fn local_addr(&self) -> std::io::Result<PeerAddr>;
 }
 
 impl CarrierPort for UdpCarrier {
-    fn send_to(&mut self, pkt: &[u8], to: SocketAddr) -> std::io::Result<usize> {
-        UdpCarrier::send_to(self, pkt, to)
+    fn send_to(&mut self, pkt: &[u8], to: PeerAddr) -> std::io::Result<usize> {
+        match to {
+            PeerAddr::Udp(addr) => UdpCarrier::send_to(self, pkt, addr),
+            PeerAddr::Eth(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "UDP-карриеру передан MAC-адрес",
+            )),
+        }
     }
-    fn try_recv(&self) -> Option<(Vec<u8>, SocketAddr)> {
-        UdpCarrier::try_recv(self)
+    fn try_recv(&mut self) -> Option<(Vec<u8>, PeerAddr)> {
+        UdpCarrier::try_recv(self).map(|(p, a)| (p, PeerAddr::Udp(a)))
     }
-    fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        UdpCarrier::local_addr(self)
+    fn local_addr(&self) -> std::io::Result<PeerAddr> {
+        UdpCarrier::local_addr(self).map(PeerAddr::Udp)
     }
 }
 
@@ -54,18 +73,50 @@ impl LossyCarrier {
 }
 
 impl CarrierPort for LossyCarrier {
-    fn send_to(&mut self, pkt: &[u8], to: SocketAddr) -> std::io::Result<usize> {
+    fn send_to(&mut self, pkt: &[u8], to: PeerAddr) -> std::io::Result<usize> {
         if self.drop_roll() {
             Ok(pkt.len()) // потеряно «успешно» для отправителя
         } else {
-            self.inner.send_to(pkt, to)
+            CarrierPort::send_to(&mut self.inner, pkt, to)
         }
     }
-    fn try_recv(&self) -> Option<(Vec<u8>, SocketAddr)> {
-        self.inner.try_recv()
+    fn try_recv(&mut self) -> Option<(Vec<u8>, PeerAddr)> {
+        CarrierPort::try_recv(&mut self.inner)
     }
-    fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.inner.local_addr()
+    fn local_addr(&self) -> std::io::Result<PeerAddr> {
+        CarrierPort::local_addr(&self.inner)
+    }
+}
+
+/// Адаптер ethernet-носителя в общий порт демона (M5: LAN без IP).
+pub struct EthMedium {
+    inner: Box<dyn nosi_eth::EthPort>,
+}
+
+impl EthMedium {
+    pub fn new(port: Box<dyn nosi_eth::EthPort>) -> Self {
+        Self { inner: port }
+    }
+}
+
+impl CarrierPort for EthMedium {
+    fn send_to(&mut self, pkt: &[u8], to: PeerAddr) -> std::io::Result<usize> {
+        match to {
+            PeerAddr::Eth(mac) => {
+                self.inner.send_to(pkt, mac)?;
+                Ok(pkt.len())
+            }
+            PeerAddr::Udp(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "ethernet-носителю передан UDP-адрес",
+            )),
+        }
+    }
+    fn try_recv(&mut self) -> Option<(Vec<u8>, PeerAddr)> {
+        self.inner.try_recv().map(|(p, m)| (p, PeerAddr::Eth(m)))
+    }
+    fn local_addr(&self) -> std::io::Result<PeerAddr> {
+        Ok(PeerAddr::Eth(self.inner.local_mac()))
     }
 }
 

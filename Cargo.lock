@@ -212,6 +212,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 name = "nosi-carrier"
 version = "0.1.0"
 dependencies = [
+ "nosi-eth",
  "nosi-l2-mesh",
  "socket2",
 ]
@@ -221,6 +222,7 @@ name = "nosi-daemon"
 version = "0.1.0"
 dependencies = [
  "nosi-carrier",
+ "nosi-eth",
  "nosi-l2-mesh",
  "nosi-l3-capsule",
  "nosi-tun",

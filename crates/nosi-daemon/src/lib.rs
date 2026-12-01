@@ -15,10 +15,11 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use nosi_carrier::{CarrierPort, UdpCarrier};
+use nosi_carrier::{CarrierPort, PeerAddr, UdpCarrier};
 use nosi_l2_mesh::{CreditLedger, HandshakeErr, MeshErr, MeshNode, NodeId};
 use nosi_l3_capsule::*;
 
+pub use nosi_carrier::PeerAddr as Peer;
 pub use nosi_l3_capsule::{HTTP_MIN_LEN, IP_MIN_LEN, OP_TUN_SEND, SCHEMA_HTTP, SCHEMA_TUN_PKT};
 
 /// HTTP-мост: вид сообщения в payload схемы SCHEMA_HTTP — запрос.
@@ -182,14 +183,14 @@ struct Unacked {
     sent_at: u64,
     tries: u8,
     cost: u64,
-    peer_addr: SocketAddr,
+    peer_addr: PeerAddr,
     pkt: Vec<u8>,
 }
 
 /// Настройка точки-точки.
 pub struct Tunnel {
     pub peer_id: NodeId,
-    pub peer_addr: SocketAddr,
+    pub peer_addr: PeerAddr,
     /// Право, подписанное пиру: владелец ресурса (пир) разрешил перенос трафика.
     pub cap_out: Capability,
     seq: u64,
@@ -206,7 +207,7 @@ pub struct Daemon {
     /// Туннели по пирам (многопользовательский режим M4 ч.3).
     tunnels: HashMap<NodeId, Tunnel>,
     /// Пиры с установленной сессией L2: id → адрес карриера.
-    sessions: HashMap<NodeId, SocketAddr>,
+    sessions: HashMap<NodeId, PeerAddr>,
     /// MVP-часы для проверки ttl капабилити (реальные часы — M4).
     now_ms: u32,
     /// Неподтверждённые пакеты (ретрансмиты до max_retx, потом дроп).
@@ -276,7 +277,7 @@ impl Daemon {
     }
 
     /// Запомнить пир сессии (после хэндшейка/получения CAP).
-    pub fn peer_session(&mut self, peer_id: NodeId, addr: SocketAddr) {
+    pub fn peer_session(&mut self, peer_id: NodeId, addr: PeerAddr) {
         self.sessions.insert(peer_id, addr);
     }
 
@@ -299,7 +300,7 @@ impl Daemon {
     pub fn establish_out(
         &mut self,
         peer_id: NodeId,
-        peer_addr: SocketAddr,
+        peer_addr: PeerAddr,
         cap_out: Capability,
         credits: u64,
     ) {
@@ -479,7 +480,7 @@ impl Daemon {
     pub fn handle_datagram(
         &mut self,
         pkt: &[u8],
-        from: SocketAddr,
+        from: PeerAddr,
         tun: &mut dyn TunPort,
         catalog: &mut nosi_l2_mesh::RealCatalog,
         my: &nosi_l2_mesh::Identity,
@@ -773,7 +774,7 @@ mod tests {
         let (_, accept) = handshake2::on_hello2(&mut db.node, &ib, &book_b, &handshake2::hello2(&ia)).unwrap();
         handshake2::on_accept2(&mut da.node, &ia, &book_a, id_b, &accept).unwrap();
         da.peer_session(id_b, addr_b);
-        db.peer_session(id_a, "127.0.0.1:1".parse().unwrap());
+        db.peer_session(id_a, PeerAddr::Udp("127.0.0.1:1".parse().unwrap()));
         let _ = id_a;
         (da, db)
     }
@@ -1366,6 +1367,63 @@ mod tests {
         assert_eq!(db.partial_len(), 0);
     }
 
+    /// HTTP-мост поверх raw-Ethernet носителя (без IP вообще): та же капсульная
+    /// труба, тот же код демона — меняется только носитель (M5).
+    #[test]
+    fn http_roundtrip_over_eth_medium() {
+        use nosi_carrier::EthMedium;
+        let (ea, eb) = nosi_eth::queue_pair();
+        let da = Daemon::new(MeshNode::from_identity(ia()), Box::new(EthMedium::new(Box::new(ea))));
+        let db = Daemon::new(MeshNode::from_identity(ib()), Box::new(EthMedium::new(Box::new(eb))));
+        let addr_a = da.carrier.local_addr().unwrap();
+        let addr_b = db.carrier.local_addr().unwrap();
+        let (mut da, mut db) = handshake_pair(da, db);
+        da.establish_out(db.node.id, addr_b, db.issue_tunnel_cap().unwrap(), 1_000_000);
+        db.establish_out(da.node.id, addr_a, da.issue_tunnel_cap().unwrap(), 1_000_000);
+        da.peer_session(db.node.id, addr_b);
+        db.peer_session(da.node.id, addr_a);
+
+        let mut cat_a = RealCatalog::new();
+        cat_a.register(ib().ed_pub_bytes(), ib().x_pub.to_bytes(), "b");
+        let mut cat_b = RealCatalog::new();
+        cat_b.register(ia().ed_pub_bytes(), ia().x_pub.to_bytes(), "a");
+        let mut tun_dummy = FakeTun::new();
+
+        da.send_http(db.node.id, HTTP_REQ, 11, &http_get_request("/eth.html")).unwrap();
+
+        // сервер получает запрос через eth-носитель
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut got = None;
+        while Instant::now() < deadline && got.is_none() {
+            if let Some((pkt, from)) = db.carrier.try_recv() {
+                let _ = db.handle_datagram(&pkt, from, &mut tun_dummy, &mut cat_b, &ib(), false);
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if let Some((peer, id, req)) = db.take_http_req() {
+                assert_eq!((peer, id), (da.node.id, 11));
+                assert_eq!(parse_request_path(&req).as_deref(), Some("/eth.html"));
+                got = Some(());
+            }
+        }
+        assert!(got.is_some(), "запрос не дошёл через eth-носитель");
+
+        let resp = http_response("200 OK", b"<p>no-ip ethernet</p>");
+        db.send_http(da.node.id, HTTP_RESP, 11, &resp).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut got_resp = None;
+        while Instant::now() < deadline && got_resp.is_none() {
+            if let Some((pkt, from)) = da.carrier.try_recv() {
+                let _ = da.handle_datagram(&pkt, from, &mut tun_dummy, &mut cat_a, &ia(), false);
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            got_resp = da.take_http_resp_for(db.node.id, 11);
+        }
+        assert_eq!(got_resp.unwrap(), resp);
+    }
+
     /// Повторная установка туннеля для того же пира не сбрасывает seq (иначе приём
     /// после re-establish ловил бы ложный replay).
     #[test]
@@ -1373,7 +1431,7 @@ mod tests {
         let da = Daemon::new(MeshNode::from_identity(ia()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
         let mut da = da;
         let cap = da.issue_tunnel_cap().unwrap();
-        let addr = "127.0.0.1:9".parse().unwrap();
+        let addr = PeerAddr::Udp("127.0.0.1:9".parse().unwrap());
         da.establish_out([9u8; 8], addr, cap, 1000);
         da.establish_out([9u8; 8], addr, cap, 1000);
         // после двух establish_out первые пакеты остаются seq=1,2… (тест структурный:

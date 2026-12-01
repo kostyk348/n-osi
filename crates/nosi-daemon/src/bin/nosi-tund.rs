@@ -1,7 +1,8 @@
 //!nosi-tund — демон N-OSI: TUN ↔ капсулы ↔ UDP-карриер (Linux, нужен CAP_NET_ADMIN).
 //!
-//! Точка-точка MVP:
-//!   nosi-tund --bind 0.0.0.0:40817 --tun nosi0 --key-hex <64hex> [--peer <ip:port>] [--tofu]
+//! Два носителя на выбор:
+//!   UDP:  nosi-tund --bind 0.0.0.0:40817 --tun nosi0 --key-hex <64hex> [--peer <ip:port>] [--tofu]
+//!   ETH:  nosi-tund --eth eth0 --no-tun --key-hex <64hex>   (LAN без IP-слоя, M5)
 //!
 //! Поднятие интерфейса (снаружи, под root):
 //!   ip addr add 10.66.0.1/30 dev nosi0 && ip link set nosi0 mtu 1400 up
@@ -24,10 +25,15 @@ mod linux {
 
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use nosi_carrier::UdpCarrier;
+    use nosi_carrier::{EthMedium, PeerAddr, UdpCarrier};
     use nosi_daemon::{Daemon, Handle, TunPort};
     use nosi_l2_mesh::{handshake2, Identity, MeshNode, RealCatalog};
     use nosi_tun::tun::TunDevice;
+
+    /// Виртуальный MAC узла из его адреса: локально-администрируемый (0x02).
+    fn mac_from_id(id: [u8; 8]) -> [u8; 6] {
+        [id[0] | 0x02, id[1], id[2], id[3], id[4], id[5]]
+    }
 
     /// Адаптер TUN под порт демона.
     struct TunWrap {
@@ -76,6 +82,7 @@ mod linux {
         let mut serve: Option<std::path::PathBuf> = None;
         let mut bridge: Option<String> = None;
         let mut no_tun = false;
+        let mut eth_iface: Option<String> = None;
         let mut it = std::env::args().skip(1);
         while let Some(a) = it.next() {
             match a.as_str() {
@@ -87,6 +94,7 @@ mod linux {
                 "--serve" => serve = Some(it.next().expect("--serve требует каталог").into()),
                 "--bridge" => bridge = it.next(),
                 "--no-tun" => no_tun = true,
+                "--eth" => eth_iface = Some(it.next().expect("--eth требует имя интерфейса")),
                 other => {
                     eprintln!("неизвестный аргумент {other}; см. шапку файла");
                     std::process::exit(2);
@@ -97,7 +105,17 @@ mod linux {
             .expect("--key-hex: 64 hex-символа = 32 байта");
         let identity = Identity::from_seed(seed);
         let node = MeshNode::from_identity(identity.clone());
-        let carrier = UdpCarrier::bind(&bind).expect("bind");
+        // носитель: raw-Ethernet (LAN без IP) или UDP поверх обычного IP
+        let mut carrier: Box<dyn nosi_carrier::CarrierPort> = match &eth_iface {
+            Some(iface) => {
+                println!("носитель: raw-Ethernet {iface} (EtherType 0x88B5)");
+                Box::new(EthMedium::new(Box::new(
+                    nosi_eth::PacketEthCarrier::open_with_src(iface, mac_from_id(node.id))
+                        .expect("AF_PACKET: нужен root/CAP_NET_RAW и существующий интерфейс"),
+                )))
+            }
+            None => Box::new(UdpCarrier::bind(&bind).expect("bind")),
+        };
         let tun = if no_tun { None } else {
             Some(TunDevice::open(&tun_name).expect("TUN: нужен root / CAP_NET_ADMIN"))
         };
@@ -108,7 +126,7 @@ mod linux {
             bind
         );
 
-        let mut daemon_inner = Daemon::new(node, Box::new(carrier));
+        let mut daemon_inner = Daemon::new(node, carrier);
         daemon_inner.adaptive_retx = true; // таймаут ретрансмита подстраивается под RTT
         let daemon = Arc::new(Mutex::new(daemon_inner));
 
@@ -150,18 +168,23 @@ mod linux {
         };
         let mut catalog = RealCatalog::new();
         let mut sent_cap = false;
+        // цель HELLO: в eth-режиме — широковещательный MAC (все узлы N-OSI в домене)
+        let hello_target: Option<PeerAddr> = match &eth_iface {
+            Some(_) => Some(PeerAddr::Eth(nosi_eth::BROADCAST)),
+            None => peer.map(PeerAddr::Udp),
+        };
         let started = Instant::now();
         loop {
             let mut d = daemon.lock().unwrap();
             // часы демона: реальное время с запуска (мс)
             d.clock_ms = started.elapsed().as_millis() as u64;
             let _ = d.tick(); // ретрансмиты + пакетный ACK
-            if peer.is_some() && !sent_cap {
+            if hello_target.is_some() && !sent_cap {
                 if d.tunnel_ready() {
                     sent_cap = true;
                 } else {
                     let hello = handshake2::hello2(&identity);
-                    let _ = d.carrier.send_to(&hello, peer.unwrap());
+                    let _ = d.carrier.send_to(&hello, hello_target.unwrap());
                 }
             }
             let datagram = d.carrier.try_recv();
