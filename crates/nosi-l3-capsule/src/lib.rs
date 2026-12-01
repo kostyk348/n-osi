@@ -26,7 +26,10 @@ pub const SCHEMA_HTTP: u32 = 3;
 pub const HTTP_MIN_LEN: usize = 9;
 pub const HDR_LEN: usize = 125;
 /// Зарезервировано: любой установленный бит флагов = ошибка парсинга.
-pub const FLAG_KNOWN_MASK: u16 = 0;
+/// Капсула нормализована: payload = [u16 real_len][данные][нулевой паддинг].
+pub const FLAG_PADDED: u16 = 0b0000_0001;
+/// Известные биты flags; неизвестные → UnknownFlag (schema-first).
+pub const FLAG_KNOWN_MASK: u16 = FLAG_PADDED;
 /// Минимальная длина IP-пакета (заголовок IPv4).
 pub const IP_MIN_LEN: usize = 20;
 
@@ -120,10 +123,15 @@ pub struct Capsule {
 }
 
 pub fn encode(c: &Capsule) -> Vec<u8> {
-    assert!(c.payload.len() <= u16::MAX as usize);
-    let mut b = Vec::with_capacity(HDR_LEN + c.payload.len());
+    encode_with(c, 0, &c.payload)
+}
+
+/// Кодирование с явными flags и готовым телом payload (внутреннее).
+fn encode_with(c: &Capsule, flags: u16, body: &[u8]) -> Vec<u8> {
+    assert!(body.len() <= u16::MAX as usize, "payload не влезает в u16");
+    let mut b = Vec::with_capacity(HDR_LEN + body.len());
     b.extend_from_slice(&c.schema_id.to_be_bytes());
-    b.extend_from_slice(&0u16.to_be_bytes());
+    b.extend_from_slice(&flags.to_be_bytes());
     b.extend_from_slice(&c.seq.to_be_bytes());
     b.extend_from_slice(&c.ttl_ms.to_be_bytes());
     b.extend_from_slice(&c.cap.signer);
@@ -132,9 +140,30 @@ pub fn encode(c: &Capsule) -> Vec<u8> {
     b.push(c.cap.op);
     b.extend_from_slice(&c.cap.uses.to_be_bytes());
     b.extend_from_slice(&c.cap.expires_ms.to_be_bytes());
-    b.extend_from_slice(&(c.payload.len() as u16).to_be_bytes());
-    b.extend_from_slice(&c.payload);
+    b.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    b.extend_from_slice(body);
     b
+}
+
+/// Размер-бакет нормализации: фиксированные ступени до 1400, дальше кратно 1024.
+pub fn normalize_bucket(total: usize) -> usize {
+    const STEPS: [usize; 7] = [128, 192, 256, 384, 512, 768, 1400];
+    if let Some(&b) = STEPS.iter().find(|&&b| b >= total) {
+        return b;
+    }
+    total.div_ceil(1024) * 1024
+}
+
+/// Кодирование с нормализацией длины: тело префиксуется u16-длиной и паддится
+/// Парсер прозрачно снимает паддинг по FLAG_PADDED.
+pub fn encode_normalized(c: &Capsule) -> Vec<u8> {
+    assert!(c.payload.len() <= u16::MAX as usize);
+    let mut body = Vec::with_capacity(2 + c.payload.len());
+    body.extend_from_slice(&(c.payload.len() as u16).to_be_bytes());
+    body.extend_from_slice(&c.payload);
+    let target = normalize_bucket(HDR_LEN + body.len());
+    body.resize(target - HDR_LEN, 0);
+    encode_with(c, FLAG_PADDED, &body)
 }
 
 pub fn parse(buf: &[u8]) -> Result<Capsule, CapsuleErr> {
@@ -166,6 +195,19 @@ pub fn parse(buf: &[u8]) -> Result<Capsule, CapsuleErr> {
         );
     }
     let payload = buf[HDR_LEN..].to_vec();
+    // нормализация: payload = [u16 real_len][данные][паддинг]
+    let payload = if flags & FLAG_PADDED != 0 {
+        if payload.len() < 2 {
+            return Err(CapsuleErr::Truncated);
+        }
+        let real = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+        if 2 + real > payload.len() {
+            return Err(CapsuleErr::Truncated);
+        }
+        payload[2..2 + real].to_vec()
+    } else {
+        payload
+    };
 
     match schema_id {
         // Демо-схема: ровно 3 байта — op u8 + arg u16 BE.
@@ -285,6 +327,30 @@ mod tests {
         }
     }
 
+    /// Нормализация: длина всегда из бакета, содержимое восстанавливается бит-в-бит.
+    #[test]
+    fn normalized_sizes_and_roundtrip() {
+        const STEPS: [usize; 7] = [128, 192, 256, 384, 512, 768, 1400];
+        for n in [20usize, 40, 120, 300, 700, 1300, 4000] {
+            let c = Capsule {
+                schema_id: SCHEMA_TUN_PKT,
+                seq: 7,
+                ttl_ms: 500,
+                cap: sign_capability(&owner(), 1, OP_TUN_SEND, 5, 10_000),
+                payload: (0..n).map(|i| (i % 251) as u8).collect(),
+            };
+            let enc = encode_normalized(&c);
+            let ok = STEPS.contains(&enc.len()) || (enc.len() > 1400 && enc.len() % 1024 == 0);
+            assert!(ok, "размер {} не из бакета", enc.len());
+            let p = parse(&enc).unwrap();
+            assert_eq!(p.payload, c.payload, "паддинг не снят корректно");
+            assert_eq!(p.seq, c.seq);
+        }
+        // обычный encode по-прежнему без флага и без паддинга
+        let c = capsule();
+        assert_eq!(parse(&encode(&c)).unwrap(), c);
+    }
+
     #[test]
     fn roundtrip() {
         let c = capsule();
@@ -311,7 +377,7 @@ mod tests {
     #[test]
     fn unknown_flag_bit_rejected() {
         let mut b = encode(&capsule());
-        b[5] |= 0b1;
+        b[5] |= 0b10; // бит 0 = FLAG_PADDED (известен), бит 1 — неизвестен
         assert_eq!(parse(&b), Err(CapsuleErr::UnknownFlag));
     }
 

@@ -269,6 +269,7 @@ pub struct Daemon {
     pub retx_timeout_ms: u64,
     /// Адаптивный таймаут по RTT (opt-in: выключен — тесты остаются детерминированными).
     pub adaptive_retx: bool,
+    pub normalize: bool,
     /// Сглаженный RTT (мс); 0 = нет выборки.
     srtt_ms: u64,
     /// Максимум ретрансмиссий одного пакета; дальше — дроп.
@@ -310,6 +311,7 @@ impl Daemon {
             clock_ms: 0,
             retx_timeout_ms: 200,
             adaptive_retx: false,
+            normalize: false,
             srtt_ms: 0,
             max_retx: 3,
             loss_dropped: 0,
@@ -340,6 +342,11 @@ impl Daemon {
     /// Баланс кредитов «я → пир».
     pub fn credits_balance_to(&self, peer: NodeId) -> u64 {
         self.credits.balance(self.node.id, peer)
+    }
+
+    /// Размеры неподтверждённых L2-конвертов (диагностика нормализации).
+    pub fn unacked_sizes(&self) -> Vec<usize> {
+        self.unacked.iter().map(|u| u.pkt.len()).collect()
     }
 
     /// Число прямых соседей (сессий).
@@ -521,7 +528,11 @@ impl Daemon {
             cap: t.cap_out,
             payload,
         };
-        let inner = encode(&capsule);
+        let inner = if self.normalize {
+            encode_normalized(&capsule)
+        } else {
+            encode(&capsule)
+        };
         // конверт L2: 24 байта заголовка + тег + inner + 16 байт poly-тега
         let cost = (24 + 1 + inner.len() + 16) as u64;
         self.credits.consume(self.node.id, peer_id, cost)?;
@@ -2038,6 +2049,52 @@ mod tests {
              &mut cat_a, &mut cat_b, &mut cat_c,
              (&ia(), &ib(), &ic()), Instant::now() + Duration::from_millis(500));
         assert_eq!(da.take_http_resp_for(id_c, 9).expect("ответ не дошёл"), resp);
+    }
+
+    /// Нормализация длин (M5 ч.5): капсула паддится до бакета, приёмник получает
+    /// исходный IP-пакет бит-в-бит, а размер конверта не выдаёт содержимое.
+    #[test]
+    fn normalization_pads_envelopes_and_preserves_payload() {
+        let da = Daemon::new(MeshNode::from_identity(ia()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        let db = Daemon::new(MeshNode::from_identity(ib()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        let addr_a = da.carrier.local_addr().unwrap();
+        let addr_b = db.carrier.local_addr().unwrap();
+        let (mut da, mut db) = handshake_pair(da, db);
+        da.establish_out(db.node.id, addr_b, db.issue_tunnel_cap().unwrap(), 1_000_000);
+        db.establish_out(da.node.id, addr_a, da.issue_tunnel_cap().unwrap(), 1_000_000);
+        da.peer_session(db.node.id, addr_b);
+        db.peer_session(da.node.id, addr_a);
+        da.normalize = true;
+
+        let mut tun_b = FakeTun::new();
+        let mut tun_dummy = FakeTun::new();
+        let mut cat_b = RealCatalog::new();
+        cat_b.register(ia().ed_pub_bytes(), ia().x_pub.to_bytes(), "a");
+
+        // два пакета разной длины → конверты попадают в фиксированные бакеты
+        da.push_ip(&ip_pkt(0x33)).unwrap();
+        da.push_ip(&ip_pkt(0x44)).unwrap();
+        const STEPS: [usize; 7] = [128, 192, 256, 384, 512, 768, 1400];
+        for sz in da.unacked_sizes() {
+            // конверт = 24 (L2 hdr) + 1 (тег) + капсула(из бакета) + 16 (poly tag)
+            let inner = sz - 24 - 1 - 16;
+            let ok = STEPS.contains(&inner) || (inner > 1400 && inner % 1024 == 0);
+            assert!(ok, "капсула {inner} байт не из бакета");
+        }
+
+        // доставка: содержимое восстановлено бит-в-бит (паддинг снят)
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && tun_b.delivered.len() < 2 {
+            if let Some((pkt, from)) = db.carrier.try_recv() {
+                let _ = db.handle_datagram(&pkt, from, &mut tun_b, &mut cat_b, &ib(), false);
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(tun_b.delivered.len(), 2);
+        assert_eq!(tun_b.delivered[0], ip_pkt(0x33));
+        assert_eq!(tun_b.delivered[1], ip_pkt(0x44));
+        let _ = &mut tun_dummy;
     }
 
     /// Повторная установка туннеля для того же пира не сбрасывает seq (иначе приём
