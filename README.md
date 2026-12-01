@@ -7,7 +7,7 @@
 Cryptographic identity · owner‑signed capabilities · credit flow control · deterministic compute · sandboxed UI
 
 [![CI](https://github.com/kostyk348/n-osi/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/n-osi/actions/workflows/ci.yml)
-![tests](https://img.shields.io/badge/tests-68%20passed-37e0b0)
+![tests](https://img.shields.io/badge/tests-69%20passed-37e0b0)
 ![layers](https://img.shields.io/badge/layers-L1…L5-6aa9ff)
 ![transport](https://img.shields.io/badge/transport-UDP%20%C2%B7%20raw--Ethernet-ffb454)
 ![license](https://img.shields.io/badge/license-AGPL--3.0-ff5d6c)
@@ -48,7 +48,7 @@ Cryptographic identity · owner‑signed capabilities · credit flow control · 
 | **L4** | Deterministic Compute & Policy | вычисление не выходит за бюджет тактов/памяти и не нарушает интерлоки |
 | **L5** | NeWS Spatial & Reactive Surface | код интерфейса не трогает сеть, диск или чужой контекст |
 
-**Каждый инвариант закреплён тестом.** Их 68 — от битого CRC до e2e‑сайта через шифрованный
+**Каждый инвариант закреплён тестом.** Их 69 — от битого CRC до e2e‑сайта через шифрованный
 оверлей и кабеля без IP между узлами.
 
 ## ✨ Что уже работает (проверено в CI, не «план»)
@@ -86,7 +86,7 @@ Cryptographic identity · owner‑signed capabilities · credit flow control · 
 ```bash
 git clone https://github.com/kostyk348/n-osi && cd n-osi
 
-cargo test --workspace        # 68 тестов — инварианты всех уровней
+cargo test --workspace        # 69 тестов — инварианты всех уровней
 cargo run -p nosi-node        # трасса L5→L3→L2→L1→L3→L4→L5 с числами
 
 # демо «сайт через оверлей + панель», без root и без TUN (любая ОС):
@@ -144,7 +144,7 @@ sudo nosi-tund --eth eth0 --no-tun --key-hex <hex64> --tofu \
 
 | Задача | Что доказывает |
 |---|---|
-| `test` (ubuntu + windows) | 68 тестов на двух ОС |
+| `test` (ubuntu + windows) | 69 тестов на двух ОС |
 | `tun-root` | реальный TUN `nosi0` создаётся ioctl‑ом |
 | `tun-e2e` | два демона, `ping` через оверлей + `curl` сайта |
 | `eth-root` | настоящий AF_PACKET на veth‑паре |
@@ -160,7 +160,8 @@ cargo test --release -p nosi-carrier -- --ignored --nocapture      # bench: 535 
 - ✅ **M0–M4** — все пять уровней, UDP‑носитель, TUN, надёжность, HTTP‑мост, мультипир, гигиена
 - ✅ **M5 ч.1–2** — raw‑Ethernet, LAN без IP, носитель‑агностичный демон, GUI‑панель
 - ✅ **M5 ч.3** — **транзит через relay**: капсулы A→B→C, обёртка [ttl|dst|inner], XOR-ближайший хоп, релей не видит содержимого
-- 🔧 **M5 ч.4** — DHT-таблица/gossip, нормализация трафика
+- ✅ **M5 ч.4** — **gossip-обнаружение**: узел узнаёт пиров дальше соседей (id+адрес) и сам инициирует хэндшейк через транзит; mesh собирается сам
+- 🔧 **M5 ч.5** — DHT-бакеты по XOR-префиксам, нормализация трафика
 - 🔧 **M6** — NeWS‑клиент: рендер сцены N‑OSI в настоящем окне
 
 Полные байтовые форматы и модель угроз: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.

@@ -85,6 +85,8 @@ pub const MSG_ACK: u8 = 0x03;
 pub const MSG_RELAY: u8 = 0x04;
 /// Стартовый TTL транзитного кадра (каждый хоп уменьшает на 1).
 pub const RELAY_TTL: u8 = 8;
+/// Gossip-обнаружение: [MSG_GOSSIP][count u8]{ [id 8][kind 1][alen 1][addr] }.
+pub const MSG_GOSSIP: u8 = 0x05;
 /// Стартовый кредит канала, выдаваемый при установке туннеля (байт).
 pub const DEFAULT_GRANT: u64 = 1 << 20;
 /// Длина Capability на проводе: signer(32) + sig(64) + resource(4) + op(1) + uses(2) + expires(4).
@@ -93,6 +95,38 @@ pub const CAP_WIRE_LEN: usize = 107;
 /// Ресурс туннеля узла: первые 4 байта его адреса. Обе стороны вычисляют одинаково.
 pub fn resource_of(id: NodeId) -> u32 {
     u32::from_be_bytes([id[0], id[1], id[2], id[3]])
+}
+
+/// Компактный адрес для gossip: [kind u8][len u8][bytes].
+/// kind 0 — IPv4+port (6 байт), kind 1 — MAC (6 байт).
+fn encode_addr(a: &PeerAddr) -> Vec<u8> {
+    match a {
+        PeerAddr::Udp(std::net::SocketAddr::V4(v4)) => {
+            let mut b = vec![0u8, 6];
+            b.extend_from_slice(&v4.ip().octets());
+            b.extend_from_slice(&v4.port().to_be_bytes());
+            b
+        }
+        PeerAddr::Udp(_) => vec![0u8, 0], // IPv6 в gossip не передаём (MVP)
+        PeerAddr::Eth(m) => {
+            let mut b = vec![1u8, 6];
+            b.extend_from_slice(m);
+            b
+        }
+    }
+}
+
+/// Обратный разбор адреса из gossip.
+fn decode_addr(kind: u8, bytes: &[u8]) -> Option<PeerAddr> {
+    match (kind, bytes.len()) {
+        (0, 6) => {
+            let ip = std::net::Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]);
+            let port = u16::from_be_bytes([bytes[4], bytes[5]]);
+            Some(PeerAddr::Udp(std::net::SocketAddr::from((ip, port))))
+        }
+        (1, 6) => Some(PeerAddr::Eth(bytes.try_into().ok()?)),
+        _ => None,
+    }
 }
 
 fn encode_cap(c: &Capability) -> Vec<u8> {
@@ -179,6 +213,8 @@ pub enum Handle {
     Ack,
     /// Датаграмма переслана дальше по маршруту (я — транзит).
     Relayed,
+    /// Получен gossip: сколько новых пиров узнали.
+    Gossip { learned: usize },
     Ignored,
 }
 
@@ -215,6 +251,12 @@ pub struct Daemon {
     tunnels: HashMap<NodeId, Tunnel>,
     /// Пиры с установленной сессией L2: id → адрес карриера.
     sessions: HashMap<NodeId, PeerAddr>,
+    /// Подсказки gossip: id пира → его адрес (для инициации хэндшейка).
+    routes: HashMap<NodeId, PeerAddr>,
+    /// Кому уже отправляли gossip (анти-петля ответов).
+    gossiped: std::collections::HashSet<NodeId>,
+    /// Кому уже слали hello (анти-спам повторов).
+    greeted: std::collections::HashSet<NodeId>,
     /// MVP-часы для проверки ttl капабилити (реальные часы — M4).
     now_ms: u32,
     /// Неподтверждённые пакеты (ретрансмиты до max_retx, потом дроп).
@@ -259,6 +301,9 @@ impl Daemon {
             credits: CreditLedger::new(),
             tunnels: HashMap::new(),
             sessions: HashMap::new(),
+            routes: HashMap::new(),
+            gossiped: std::collections::HashSet::new(),
+            greeted: std::collections::HashSet::new(),
             now_ms: 0,
             unacked: std::collections::VecDeque::new(),
             ack_pending: Vec::new(),
@@ -342,6 +387,62 @@ impl Daemon {
     /// Нужна для хэндшейка через релей: hello/accept не имеют L2-конверта.
     pub fn route_to(&mut self, pkt: &[u8], dst: NodeId) -> Result<(), DaemonErr> {
         self.route_out(pkt, dst)
+    }
+
+    /// Число известных (по gossip) пиров вне сессий.
+    pub fn known_routes(&self) -> usize {
+        self.routes.len()
+    }
+
+    /// Разослать соседям gossip о своих прямых соседях (discovery для mesh).
+    /// Повторно одному и тому же пиру не шлём (анти-петля).
+    pub fn send_gossip(&mut self, to: NodeId) -> Result<(), DaemonErr> {
+        if !self.gossiped.insert(to) {
+            return Ok(());
+        }
+        let mut body = Vec::with_capacity(3 + self.sessions.len() * 16);
+        body.push(MSG_GOSSIP);
+        let entries: Vec<(NodeId, PeerAddr)> = self
+            .sessions
+            .iter()
+            .filter(|(k, _)| **k != to)
+            .map(|(k, v)| (*k, *v))
+            .collect();
+        body.push(entries.len().min(255) as u8);
+        for (id, a) in entries.iter().take(255) {
+            body.extend_from_slice(id);
+            body.extend_from_slice(&encode_addr(a));
+        }
+        let pkt = self.node.send_secured(to, &body)?;
+        self.route_out(&pkt, to)
+    }
+
+    /// Попробовать инициировать хэндшейк с обнаруженными через gossip пирами.
+    /// Каждому — один hello (анти-спам); маршрут ищется по таблице сессий.
+    pub fn hello_candidates(&mut self) -> usize {
+        let Some(ia) = self.node.identity.clone() else {
+            return 0;
+        };
+        let cands: Vec<NodeId> = self
+            .routes
+            .keys()
+            .copied()
+            .filter(|id| {
+                !self.sessions.contains_key(id)
+                    && !self.tunnels.contains_key(id)
+                    && !self.greeted.contains(id)
+            })
+            .collect();
+        let mut sent = 0;
+        for id in cands {
+            if self.greeted.insert(id) {
+                let hello = nosi_l2_mesh::handshake2::hello2(&ia);
+                if self.route_out(&hello, id).is_ok() {
+                    sent += 1;
+                }
+            }
+        }
+        sent
     }
 
     /// XOR-дистанция между адресами (Kademlia-метрика) — выбор следующего хопа.
@@ -516,7 +617,7 @@ impl Daemon {
         }
         let pending_ip = 0; // TUN-очередь читается потоком — счётчик не держим
         format!(
-            "{{\"node\":\"{:016x}\",\"local\":\"{}\",\"tunnels\":{},\"peers\":[{}],\"unacked\":{},\"loss_dropped\":{},\"retx_timeout_ms\":{},\"adaptive\":{},\"pending_ip\":{},\"partial_http\":{}}}",
+            "{{\"node\":\"{:016x}\",\"local\":\"{}\",\"tunnels\":{},\"peers\":[{}],\"unacked\":{},\"loss_dropped\":{},\"retx_timeout_ms\":{},\"adaptive\":{},\"pending_ip\":{},\"partial_http\":{},\"routes\":{}}}",
             u64::from_be_bytes(self.node.id),
             local,
             self.tunnels.len(),
@@ -526,7 +627,8 @@ impl Daemon {
             self.retx_timeout_ms,
             self.adaptive_retx,
             pending_ip,
-            self.http_partial.len()
+            self.http_partial.len(),
+            self.routes.len()
         )
     }
 
@@ -623,7 +725,11 @@ impl Daemon {
                 self.register_peer_owner(catalog, pid);
                 if depth == 0 {
                     self.sessions.insert(pid, from);
+                    let _ = self.send_gossip(pid);
                 }
+                // ответ маршрутизируется автоматически (прямо или транзитом) —
+                // узел самодостаточен, вызывающему ничего доделывать не нужно
+                let _ = self.route_to(&reply, pid);
                 return Ok(Handle::Hello { reply, peer: pid });
             }
             if &pkt[0..2] == b"A2" {
@@ -634,6 +740,7 @@ impl Daemon {
                 self.register_peer_owner(catalog, pid);
                 if depth == 0 {
                     self.sessions.insert(pid, from);
+                    let _ = self.send_gossip(pid);
                 }
                 return Ok(Handle::Accept { peer: pid });
             }
@@ -663,12 +770,47 @@ impl Daemon {
                     Ok(Handle::Relayed)
                 }
             }
+            MSG_GOSSIP => {
+                // подсказки о пирах дальше соседей: [count]{ [id 8][kind 1][alen 1][addr] }
+                let cnt = *inner.get(1).ok_or(DaemonErr::BadMsg)? as usize;
+                let mut off = 2usize;
+                let mut learned = 0usize;
+                for _ in 0..cnt {
+                    if off + 10 > inner.len() {
+                        break;
+                    }
+                    let id: NodeId = inner[off..off + 8].try_into().unwrap();
+                    off += 8;
+                    let kind = inner[off];
+                    let alen = inner[off + 1] as usize;
+                    off += 2;
+                    if off + alen > inner.len() {
+                        break;
+                    }
+                    let addr = decode_addr(kind, &inner[off..off + alen]);
+                    off += alen;
+                    if let Some(a) = addr {
+                        if id != self.node.id && !self.sessions.contains_key(&id) {
+                            if !self.routes.contains_key(&id) {
+                                learned += 1;
+                            }
+                            self.routes.insert(id, a);
+                        }
+                    }
+                }
+                // ответная рассылка своим соседям (анти-петля — через gossiped)
+                if depth == 0 {
+                    let _ = self.send_gossip(src);
+                }
+                Ok(Handle::Gossip { learned })
+            }
             MSG_CAP => {
                 let cap = decode_cap(&inner[1..])?;
                 self.register_peer_owner(catalog, src);
                 self.establish_out(src, from, cap, DEFAULT_GRANT);
                 if depth == 0 {
                     self.sessions.insert(src, from);
+                    let _ = self.send_gossip(src);
                 }
                 Ok(Handle::CapReceived { peer: src })
             }
@@ -831,6 +973,7 @@ footer{padding:14px 24px;color:var(--mut);font-size:11px;border-top:1px solid va
  <div class="card"><div class="k">Потеряно (после ретрансмиссий)</div><div class="v" id="loss">0</div></div>
  <div class="card"><div class="k">Ретрансли-таймаут</div><div class="v" id="retx">—</div></div>
  <div class="card"><div class="k">Сборок HTTP</div><div class="v" id="partial">0</div></div>
+ <div class="card"><div class="k">Известно пиров (gossip)</div><div class="v" id="routes">0</div></div>
  <div class="card wide"><div class="k">Пиры</div>
   <table><thead><tr><th>id</th><th>адрес</th><th>туннель</th><th>кредиты</th></tr></thead>
   <tbody id="peers"><tr><td colspan="4" style="color:var(--mut)">нет пиров — жду хэндшейк…</td></tr></tbody></table>
@@ -849,7 +992,7 @@ async function tick(){
   $('tunnels').textContent=s.tunnels; $('peers-n').textContent=s.peers.length;
   $('unacked').textContent=s.unacked; $('loss').textContent=s.loss_dropped;
   $('retx').textContent=s.retx_timeout_ms+' мс'+(s.adaptive?' · адапт.':'');
-  $('partial').textContent=s.partial_http; $('ts').textContent=new Date().toLocaleTimeString();
+  $('partial').textContent=s.partial_http; $('routes').textContent=s.routes||0; $('ts').textContent=new Date().toLocaleTimeString();
   if(s.peers.length){
    $('peers').innerHTML=s.peers.map(p=>`<tr><td>${p.id}</td><td>${p.addr}</td>
      <td><span class="badge ${p.tunnel?'ok':'no'}">${p.tunnel?'готов':'нет'}</span></td><td>${p.credits}</td></tr>`).join('');
@@ -1771,8 +1914,8 @@ mod tests {
             found.expect("accept от C не получен")
         };
 
-        // 2) accept домой A (тоже через B) — устанавливается сессия A↔C
-        dc.route_to(&accept, id_a).expect("accept в релей");
+        // 2) accept уже ушёл автоматически из диспетчера C (route_to внутри hd)
+        let _ = &accept;
         pump(&mut da, &mut db, &mut dc, &mut tun, &mut cat_a, &mut cat_b, &mut cat_c,
              (&ia(), &ib(), &ic()), Instant::now() + Duration::from_millis(400));
 
@@ -1801,6 +1944,100 @@ mod tests {
         assert_eq!(got, resp);
         // B — транзит: у него сессии только с соседями A и C, туннеля «A↔C» нет
         assert_eq!(db.sessions_len(), 2);
+    }
+
+    /// Gossip-discovery (M5 ч.4): A знает только соседа B; из gossip B A узнаёт
+    /// узел C (id + адрес) и сам инициирует хэндшейк через транзит. Цепь
+    /// собирается без ручной подсказки — и HTTP идёт A→B→C.
+    #[test]
+    fn gossip_discovery_assembles_chain() {
+        fn ic() -> nosi_l2_mesh::Identity {
+            nosi_l2_mesh::Identity::from_seed([44u8; 32])
+        }
+        let da = Daemon::new(MeshNode::from_identity(ia()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        let db = Daemon::new(MeshNode::from_identity(ib()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        let dc = Daemon::new(MeshNode::from_identity(ic()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        let (mut da, mut db) = handshake_pair(da, db);
+        let (mut dc, mut db) = handshake_pair(dc, db);
+        let (id_a, id_b, id_c) = (da.node.id, db.node.id, dc.node.id);
+        db.peer_session(id_a, da.carrier.local_addr().unwrap());
+        db.peer_session(id_c, dc.carrier.local_addr().unwrap());
+        let mut tun = FakeTun::new();
+        let mut cat_a = RealCatalog::new();
+        let mut cat_b = RealCatalog::new();
+        let mut cat_c = RealCatalog::new();
+
+        fn pump(
+            da: &mut Daemon,
+            db: &mut Daemon,
+            dc: &mut Daemon,
+            tun: &mut FakeTun,
+            cat_a: &mut RealCatalog,
+            cat_b: &mut RealCatalog,
+            cat_c: &mut RealCatalog,
+            ids: (&nosi_l2_mesh::Identity, &nosi_l2_mesh::Identity, &nosi_l2_mesh::Identity),
+            deadline: Instant,
+        ) {
+            while Instant::now() < deadline {
+                loop {
+                    let Some((pkt, from)) = da.carrier.try_recv() else { break };
+                    let _ = da.handle_datagram(&pkt, from, tun, cat_a, ids.0, true);
+                }
+                let _ = da.tick();
+                loop {
+                    let Some((pkt, from)) = db.carrier.try_recv() else { break };
+                    let _ = db.handle_datagram(&pkt, from, tun, cat_b, ids.1, true);
+                }
+                let _ = db.tick();
+                loop {
+                    let Some((pkt, from)) = dc.carrier.try_recv() else { break };
+                    let _ = dc.handle_datagram(&pkt, from, tun, cat_c, ids.2, true);
+                }
+                let _ = dc.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        // A рассылает gossip соседу B; B отвечает своим — в ответе едет узел C.
+        // Ни A, ни тест не передают C ни id, ни адрес: только gossip.
+        da.send_gossip(id_b).unwrap();
+        pump(&mut da, &mut db, &mut dc, &mut tun,
+             &mut cat_a, &mut cat_b, &mut cat_c,
+             (&ia(), &ib(), &ic()), Instant::now() + Duration::from_millis(300));
+        assert!(da.known_routes() >= 1, "A не узнал C из gossip");
+
+        // A сам инициирует hello к C (маршрут — через B)
+        let sent = da.hello_candidates();
+        assert!(sent >= 1, "hello к обнаруженному C не ушёл");
+        pump(&mut da, &mut db, &mut dc, &mut tun,
+             &mut cat_a, &mut cat_b, &mut cat_c,
+             (&ia(), &ib(), &ic()), Instant::now() + Duration::from_millis(400));
+
+        // Ответная сторона: C сгенерировал accept — доставляем через B,
+        // затем CAP-обмен в обе стороны (как в bin: после Accept шлём cap)
+        // A получает Accept → сразу шлём свою cap; C шлёт cap на приёме hello-cap потока.
+        da.send_my_cap(id_c).expect("сессия A↔C не установлена (accept не дошёл?)");
+        dc.send_my_cap(id_a).expect("сессия C↔A не установлена");
+        pump(&mut da, &mut db, &mut dc, &mut tun,
+             &mut cat_a, &mut cat_b, &mut cat_c,
+             (&ia(), &ib(), &ic()), Instant::now() + Duration::from_millis(500));
+        assert!(da.tunnel_ready() && dc.tunnel_ready(), "туннели не собраны");
+
+        // HTTP через цепь
+        da.send_http(id_c, HTTP_REQ, 9, &http_get_request("/discovered.html")).unwrap();
+        pump(&mut da, &mut db, &mut dc, &mut tun,
+             &mut cat_a, &mut cat_b, &mut cat_c,
+             (&ia(), &ib(), &ic()), Instant::now() + Duration::from_millis(500));
+        let (peer, id, req) = dc.take_http_req().expect("запрос не дошёл");
+        assert_eq!((peer, id), (id_a, 9));
+        assert_eq!(parse_request_path(&req).as_deref(), Some("/discovered.html"));
+
+        let resp = http_response("200 OK", b"found via gossip");
+        dc.send_http(id_a, HTTP_RESP, 9, &resp).unwrap();
+        pump(&mut da, &mut db, &mut dc, &mut tun,
+             &mut cat_a, &mut cat_b, &mut cat_c,
+             (&ia(), &ib(), &ic()), Instant::now() + Duration::from_millis(500));
+        assert_eq!(da.take_http_resp_for(id_c, 9).expect("ответ не дошёл"), resp);
     }
 
     /// Повторная установка туннеля для того же пира не сбрасывает seq (иначе приём

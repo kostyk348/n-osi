@@ -7,7 +7,7 @@
 Cryptographic identity · owner‑signed capabilities · credit flow control · deterministic compute · sandboxed UI
 
 [![CI](https://github.com/kostyk348/n-osi/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/n-osi/actions/workflows/ci.yml)
-![tests](https://img.shields.io/badge/tests-68%20passed-37e0b0)
+![tests](https://img.shields.io/badge/tests-69%20passed-37e0b0)
 ![layers](https://img.shields.io/badge/layers-L1…L5-6aa9ff)
 ![transport](https://img.shields.io/badge/transport-UDP%20%C2%B7%20raw--Ethernet-ffb454)
 ![license](https://img.shields.io/badge/license-AGPL--3.0-ff5d6c)
@@ -48,7 +48,7 @@ Cryptographic identity · owner‑signed capabilities · credit flow control · 
 | **L4** | Deterministic Compute & Policy | a computation cannot exceed its fuel/memory budget or bypass interlocks |
 | **L5** | NeWS Spatial & Reactive Surface | UI code never touches network, disk or foreign context |
 
-**Every invariant is enforced by a test.** There are 68 — from bit-flipped CRC to an e2e site
+**Every invariant is enforced by a test.** There are 69 — from bit-flipped CRC to an e2e site
 served through the encrypted overlay and a cable with zero IP addresses.
 
 ## ✨ What already works (CI-proven, not “planned”)
@@ -85,7 +85,7 @@ address, medium, tunnels, loss and credit counters; refreshed every 800 ms, loca
 ```bash
 git clone https://github.com/kostyk348/n-osi && cd n-osi
 
-cargo test --workspace        # 68 tests — every layer invariant
+cargo test --workspace        # 69 tests — every layer invariant
 cargo run -p nosi-node        # trace L5→L3→L2→L1→L3→L4→L5 with numbers
 
 # overlay site + dashboard demo, no root, no TUN (any OS):
@@ -143,7 +143,7 @@ sudo nosi-tund --eth eth0 --no-tun --key-hex <hex64> --tofu \
 
 | Job | What it proves |
 |---|---|
-| `test` (ubuntu + windows) | 68 tests on two OSes |
+| `test` (ubuntu + windows) | 69 tests on two OSes |
 | `tun-root` | a real `nosi0` TUN is created via ioctl |
 | `tun-e2e` | two daemons, `ping` through the overlay + `curl` of a site |
 | `eth-root` | real AF_PACKET on a veth pair |
@@ -159,7 +159,8 @@ cargo test --release -p nosi-carrier -- --ignored --nocapture      # bench: 535 
 - ✅ **M0–M4** — all five layers, UDP medium, TUN, reliability, HTTP bridge, multi-peer, hygiene
 - ✅ **M5 p.1–2** — raw‑Ethernet, IP‑less LAN, medium‑agnostic daemon, GUI dashboard
 - ✅ **M5 p.3** — **relay transit**: capsules A→B→C, [ttl|dst|inner] envelope, XOR-closest hop, relay sees no content
-- 🔧 **M5 p.4** — DHT table/gossip, traffic normalization
+- ✅ **M5 p.4** — **gossip discovery**: a node learns peers beyond its neighbors (id+addr) and initiates handshakes through relays; the mesh self-assembles
+- 🔧 **M5 p.5** — DHT buckets, traffic normalization
 - 🔧 **M6** — NeWS client: rendering the N‑OSI scene in a real window
 
 Full byte layouts and threat model: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.

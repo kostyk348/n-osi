@@ -186,6 +186,7 @@ mod linux {
             // часы демона: реальное время с запуска (мс)
             d.clock_ms = started.elapsed().as_millis() as u64;
             let _ = d.tick(); // ретрансмиты + пакетный ACK
+            let _ = d.hello_candidates(); // discovery: hello обнаруженным через gossip
             if hello_target.is_some() && !sent_cap {
                 if d.tunnel_ready() {
                     sent_cap = true;
@@ -203,10 +204,8 @@ mod linux {
             let mut d = daemon.lock().unwrap();
             let res = d.handle_datagram(&pkt, from, &mut *writer, &mut catalog, &identity, tofu);
             match res {
-                Ok(Handle::Hello { reply, peer }) => {
-                    println!("handshake: HELLO от {:016x}", u64::from_be_bytes(peer));
-                    // ответ маршрутизируется (прямо или транзитом)
-                    let _ = d.route_to(&reply, peer);
+                Ok(Handle::Hello { peer, .. }) => {
+                    println!("handshake: HELLO от {:016x} (ответ отправлен)", u64::from_be_bytes(peer));
                 }
                 Ok(Handle::Accept { peer }) => {
                     println!("handshake: ACCEPT от {:016x}, отправляю свою Capability", u64::from_be_bytes(peer));
