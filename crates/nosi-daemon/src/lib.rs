@@ -416,6 +416,47 @@ impl Daemon {
         self.http_partial.len()
     }
 
+    /// Снимок состояния для GUI/JSON: пиры, туннели, счётчики.
+    pub fn status_json(&self) -> String {
+        let local = self
+            .carrier
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| "?".into());
+        let mut peers = String::new();
+        let mut ids: Vec<NodeId> = self.sessions.keys().copied().collect();
+        ids.sort();
+        for (i, pid) in ids.iter().enumerate() {
+            let Some(addr) = self.sessions.get(pid) else { continue };
+            let tunneled = self.tunnels.contains_key(pid);
+            let credits = self.credits.balance(self.node.id, *pid);
+            if i > 0 {
+                peers.push(',');
+            }
+            peers.push_str(&format!(
+                "{{\"id\":\"{:016x}\",\"addr\":\"{}\",\"tunnel\":{},\"credits\":{}}}",
+                u64::from_be_bytes(*pid),
+                addr,
+                tunneled,
+                credits
+            ));
+        }
+        let pending_ip = 0; // TUN-очередь читается потоком — счётчик не держим
+        format!(
+            "{{\"node\":\"{:016x}\",\"local\":\"{}\",\"tunnels\":{},\"peers\":[{}],\"unacked\":{},\"loss_dropped\":{},\"retx_timeout_ms\":{},\"adaptive\":{},\"pending_ip\":{},\"partial_http\":{}}}",
+            u64::from_be_bytes(self.node.id),
+            local,
+            self.tunnels.len(),
+            peers,
+            self.unacked.len(),
+            self.loss_dropped,
+            self.retx_timeout_ms,
+            self.adaptive_retx,
+            pending_ip,
+            self.http_partial.len()
+        )
+    }
+
     /// Прогон часов и служебной работы: ретрансмиты + пакетный ACK.
     /// Вызывающий код заранее выставляет `clock_ms` (bin — реальное время; тесты — вручную).
     /// Возвращает число ретрансмиссий.
@@ -639,6 +680,114 @@ impl Daemon {
 
 /// Сколько пакетов обрабатывает один вызов `pump_out` (bounded, без бесконечных циклов).
 pub const PUMP_BATCH: usize = 64;
+
+/// Страница панели (тёмная, самодостаточная, обновляется через /status).
+const UI_HTML: &str = r#"<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>N-OSI · панель узла</title>
+<style>
+:root{--bg:#0b0e13;--card:#12161f;--line:#1f2633;--fg:#e7ecf3;--mut:#8b96a8;--acc:#37e0b0;--warn:#ffb454;--bad:#ff5d6c}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+header{display:flex;align-items:center;gap:12px;padding:18px 24px;border-bottom:1px solid var(--line)}
+h1{font-size:17px;margin:0;letter-spacing:.08em}
+h1 b{color:var(--acc)}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--acc);box-shadow:0 0 0 0 rgba(55,224,176,.6);animation:p 1.6s infinite}
+@keyframes p{0%{box-shadow:0 0 0 0 rgba(55,224,176,.55)}70%{box-shadow:0 0 0 10px rgba(55,224,176,0)}100%{box-shadow:0 0 0 0 rgba(55,224,176,0)}}
+.chip{margin-left:auto;font-size:12px;color:var(--mut)}
+main{padding:22px;display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(180px,1fr))}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+.card .k{font-size:11px;text-transform:uppercase;letter-spacing:.12em;color:var(--mut)}
+.card .v{font-size:22px;margin-top:6px;font-variant-numeric:tabular-nums}
+.card .v.small{font-size:13px;word-break:break-all}
+.wide{grid-column:1/-1}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{color:var(--mut);font-weight:500;font-size:11px;text-transform:uppercase;letter-spacing:.1em}
+.badge{display:inline-block;padding:1px 8px;border-radius:99px;font-size:11px}
+.ok{background:rgba(55,224,176,.12);color:var(--acc)}
+.no{background:rgba(255,93,108,.12);color:var(--bad)}
+footer{padding:14px 24px;color:var(--mut);font-size:11px;border-top:1px solid var(--line)}
+.lv{display:inline-flex;gap:14px;flex-wrap:wrap}
+.lv span b{color:var(--acc)}
+</style></head><body>
+<header><div class="dot"></div><h1>N-OSI <b>·</b> панель узла</h1><div class="chip" id="ts">—</div></header>
+<main>
+ <div class="card"><div class="k">Адрес узла</div><div class="v small" id="node">…</div></div>
+ <div class="card"><div class="k">Носитель</div><div class="v small" id="local">…</div></div>
+ <div class="card"><div class="k">Туннели</div><div class="v" id="tunnels">0</div></div>
+ <div class="card"><div class="k">Пиров</div><div class="v" id="peers-n">0</div></div>
+ <div class="card"><div class="k">Неподтверждённых</div><div class="v" id="unacked">0</div></div>
+ <div class="card"><div class="k">Потеряно (после ретрансмиссий)</div><div class="v" id="loss">0</div></div>
+ <div class="card"><div class="k">Ретрансли-таймаут</div><div class="v" id="retx">—</div></div>
+ <div class="card"><div class="k">Сборок HTTP</div><div class="v" id="partial">0</div></div>
+ <div class="card wide"><div class="k">Пиры</div>
+  <table><thead><tr><th>id</th><th>адрес</th><th>туннель</th><th>кредиты</th></tr></thead>
+  <tbody id="peers"><tr><td colspan="4" style="color:var(--mut)">нет пиров — жду хэндшейк…</td></tr></tbody></table>
+ </div>
+</main>
+<footer><div class="lv">
+ <span><b>L1</b> кадр</span><span><b>L2</b> шифр/кредиты</span><span><b>L3</b> капсула/права</span>
+ <span><b>L4</b> политика</span><span><b>L5</b> сцена</span></div>
+ <div style="margin-top:6px">живое состояние демона · обновление 800 мс · панель слушает только localhost</div></footer>
+<script>
+const $=id=>document.getElementById(id);
+async function tick(){
+ try{
+  const r=await fetch('/status',{cache:'no-store'}); const s=await r.json();
+  $('node').textContent=s.node; $('local').textContent=s.local;
+  $('tunnels').textContent=s.tunnels; $('peers-n').textContent=s.peers.length;
+  $('unacked').textContent=s.unacked; $('loss').textContent=s.loss_dropped;
+  $('retx').textContent=s.retx_timeout_ms+' мс'+(s.adaptive?' · адапт.':'');
+  $('partial').textContent=s.partial_http; $('ts').textContent=new Date().toLocaleTimeString();
+  if(s.peers.length){
+   $('peers').innerHTML=s.peers.map(p=>`<tr><td>${p.id}</td><td>${p.addr}</td>
+     <td><span class="badge ${p.tunnel?'ok':'no'}">${p.tunnel?'готов':'нет'}</span></td><td>${p.credits}</td></tr>`).join('');
+  }
+ }catch(e){ $('ts').textContent='нет связи с демоном'; }
+ setTimeout(tick,800);
+}
+tick();
+</script></body></html>"#;
+
+/// Веб-панель состояния (GUI): GET / — страница, GET /status — JSON.
+/// Слушать только localhost: панель не аутентифицирована.
+pub fn spawn_ui(daemon: Arc<Mutex<Daemon>>, addr: &str) -> std::io::Result<SocketAddr> {
+    let listener = std::net::TcpListener::bind(addr)?;
+    let local = listener.local_addr()?;
+    println!("панель N-OSI: http://{local}/");
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let d = daemon.clone();
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 4096];
+                let n = conn.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (body, ctype) = if req.starts_with("GET /status") {
+                    (d.lock().unwrap().status_json(), "application/json")
+                } else if req.starts_with("GET /") {
+                    (UI_HTML.to_string(), "text/html; charset=utf-8")
+                } else {
+                    ("not found".to_string(), "text/plain; charset=utf-8")
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK
+Content-Type: {ctype}
+Content-Length: {}
+Connection: close
+
+",
+                    body.len()
+                );
+                let resp = format!("{head}{body}");
+                let _ = conn.write_all(resp.as_bytes());
+            });
+        }
+    });
+    Ok(local)
+}
 
 /// Сервер HTTP: запросы из туннеля → файлы каталога → ответы (санитизация путей внутри).
 /// Ответ уходит именно запросившему пиру — сервер обслуживает несколько клиентов.

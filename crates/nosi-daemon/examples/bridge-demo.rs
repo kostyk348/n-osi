@@ -1,6 +1,6 @@
 //! Демо HTTP-моста N-OSI в одном процессе, без TUN:
-//! два узла → подписанный хэндшейк → сессия → мост (TCP 127.0.0.1:8088) → сервер (site-demo/).
-//! Браузер открывает http://127.0.0.1:8088/ — страница едет капсулами через оверлей.
+//! два узла → подписанный хэндшейк → сессия → мост (TCP 127.0.0.1:8098) → сервер (site-demo/).
+//! Браузер открывает http://127.0.0.1:8098/ — страница едет капсулами через оверлей.
 //!
 //! Запуск: cargo run -p nosi-daemon --example bridge-demo
 //! Остановка: Ctrl+C
@@ -73,7 +73,9 @@ fn main() {
     }
 
     spawn_server(db.clone(), site);
-    let bridge = spawn_bridge(da.clone(), "127.0.0.1:8088", id_b).unwrap();
+    let bridge = spawn_bridge(da.clone(), "127.0.0.1:8098", id_b).unwrap();
+    let ui = nosi_daemon::spawn_ui(da.clone(), "127.0.0.1:8099").unwrap();
+    println!("панель: http://{ui}/");
     println!("готово: http://{bridge}/  (Ctrl+C — выход)");
 
     loop {

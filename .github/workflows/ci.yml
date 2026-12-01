@@ -52,8 +52,8 @@ jobs:
           sudo ip link add nosiA type veth peer name nosiB
           sudo ip link set nosiA up
           sudo ip link set nosiB up
-          sudo target/release/nosi-tund --eth nosiA --no-tun --key-hex "$KA" --bridge 127.0.0.1:18081 > eth_a.log 2>&1 &
-          sudo target/release/nosi-tund --eth nosiB --no-tun --key-hex "$KB" --serve /tmp/site > eth_b.log 2>&1 &
+          sudo target/release/nosi-tund --eth nosiA --no-tun --key-hex "$KA" --bridge 127.0.0.1:18081 --tofu > eth_a.log 2>&1 &
+          sudo target/release/nosi-tund --eth nosiB --no-tun --key-hex "$KB" --serve /tmp/site --tofu > eth_b.log 2>&1 &
           sleep 6
           echo "--- между узлами ни одного IP-адреса (только ethernet) ---"
           INET=$( (ip -4 addr show nosiA; ip -4 addr show nosiB) | grep -c inet || true )

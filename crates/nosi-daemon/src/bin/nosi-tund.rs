@@ -83,6 +83,7 @@ mod linux {
         let mut bridge: Option<String> = None;
         let mut no_tun = false;
         let mut eth_iface: Option<String> = None;
+        let mut ui: Option<String> = None;
         let mut it = std::env::args().skip(1);
         while let Some(a) = it.next() {
             match a.as_str() {
@@ -95,6 +96,7 @@ mod linux {
                 "--bridge" => bridge = it.next(),
                 "--no-tun" => no_tun = true,
                 "--eth" => eth_iface = Some(it.next().expect("--eth требует имя интерфейса")),
+                "--ui" => ui = it.next(),
                 other => {
                     eprintln!("неизвестный аргумент {other}; см. шапку файла");
                     std::process::exit(2);
@@ -146,6 +148,11 @@ mod linux {
                     None => std::thread::sleep(Duration::from_millis(10)),
                 }
             });
+        }
+
+        // Панель состояния (GUI): живой дашборд на localhost
+        if let Some(addr) = ui {
+            nosi_daemon::spawn_ui(daemon.clone(), &addr).expect("ui bind");
         }
 
         // Сервер HTTP (--serve): запросы из туннеля → файлы каталога → ответ

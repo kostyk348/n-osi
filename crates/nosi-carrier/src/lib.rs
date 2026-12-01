@@ -24,6 +24,24 @@ pub enum PeerAddr {
     Eth(MacAddr),
 }
 
+impl std::fmt::Display for PeerAddr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PeerAddr::Udp(a) => write!(f, "udp://{a}"),
+            PeerAddr::Eth(m) => write!(
+                f,
+                "eth://{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                m[0], m[1], m[2], m[3], m[4], m[5]
+            ),
+        }
+    }
+}
+
+/// Hex-вид адреса узла для логов/JSON (16 символов, big-endian).
+pub fn hex_id(id: [u8; 8]) -> String {
+    format!("{:016x}", u64::from_be_bytes(id))
+}
+
 /// Порт носителя: то, чем пользуется демон (UDP, ethernet или обёртка с потерями).
 pub trait CarrierPort: Send {
     fn send_to(&mut self, pkt: &[u8], to: PeerAddr) -> std::io::Result<usize>;
