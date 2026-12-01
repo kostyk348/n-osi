@@ -202,6 +202,24 @@ impl SceneGraph {
         self.ids.iter().position(|&i| i == id)
     }
 
+    /// Удаление узла (окно закрыто приложением). Дельта для сети — `FIELD_TEXT`
+    /// с пустым текстом и флагом удаления не нужна: удаление передаётся как
+    /// отдельная команда протокола L5 (см. nosi-news-proto), сцена только
+    /// применяет его локально.
+    pub fn remove(&mut self, id: u32) -> bool {
+        if let Some(i) = self.index_of(id) {
+            self.ids.swap_remove(i);
+            self.x.swap_remove(i);
+            self.y.swap_remove(i);
+            self.texts.swap_remove(i);
+            self.binding.swap_remove(i);
+            true
+        } else {
+            false
+        }
+    }
+
+
     /// Хэш состояния реплики (FNV-1a по ids/координатам/текстам): две реплики,
     /// применившие один набор дельт в разном порядке, обязаны совпасть.
     pub fn state_hash(&self) -> u64 {
@@ -344,5 +362,21 @@ mod tests {
         let mut d = g.set_pos(1, 1, 1).unwrap();
         d[2] = 9; // чужой id
         assert!(g.apply_delta(&d).is_err());
+    }
+    #[test]
+    fn remove_takes_node_out_of_scene() {
+        let mut s = SceneGraph::new();
+        s.add(1, 0, 0, "a");
+        s.add(2, 10, 10, "b");
+        s.add(3, 20, 20, "c");
+        let h0 = s.state_hash();
+        assert!(s.remove(2));
+        assert!(!s.remove(2), "повторное удаление — false");
+        assert_eq!(s.ids.len(), 2);
+        assert!(s.index_of(2).is_none());
+        assert!(s.index_of(1).is_some() && s.index_of(3).is_some());
+        assert_ne!(s.state_hash(), h0, "хэш изменился");
+        // удаление не ломает дельты остальных
+        assert!(s.set_pos(3, 99, 99).is_some());
     }
 }
