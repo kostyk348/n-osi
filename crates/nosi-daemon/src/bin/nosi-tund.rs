@@ -205,7 +205,8 @@ mod linux {
             match res {
                 Ok(Handle::Hello { reply, peer }) => {
                     println!("handshake: HELLO от {:016x}", u64::from_be_bytes(peer));
-                    let _ = d.carrier.send_to(&reply, from);
+                    // ответ маршрутизируется (прямо или транзитом)
+                    let _ = d.route_to(&reply, peer);
                 }
                 Ok(Handle::Accept { peer }) => {
                     println!("handshake: ACCEPT от {:016x}, отправляю свою Capability", u64::from_be_bytes(peer));

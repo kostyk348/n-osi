@@ -81,6 +81,10 @@ pub const MSG_DATA: u8 = 0x01;
 pub const MSG_CAP: u8 = 0x02;
 /// Тег полезной нагрузки защищённого канала: ACK полученных seq (контроль).
 pub const MSG_ACK: u8 = 0x03;
+/// Транзит: [MSG_RELAY][ttl u8][dst NodeId][вложенная датаграмма].
+pub const MSG_RELAY: u8 = 0x04;
+/// Стартовый TTL транзитного кадра (каждый хоп уменьшает на 1).
+pub const RELAY_TTL: u8 = 8;
 /// Стартовый кредит канала, выдаваемый при установке туннеля (байт).
 pub const DEFAULT_GRANT: u64 = 1 << 20;
 /// Длина Capability на проводе: signer(32) + sig(64) + resource(4) + op(1) + uses(2) + expires(4).
@@ -173,6 +177,8 @@ pub enum Handle {
     Accept { peer: NodeId },
     CapReceived { peer: NodeId },
     Ack,
+    /// Датаграмма переслана дальше по маршруту (я — транзит).
+    Relayed,
     Ignored,
 }
 
@@ -183,7 +189,8 @@ struct Unacked {
     sent_at: u64,
     tries: u8,
     cost: u64,
-    peer_addr: PeerAddr,
+    /// Конечный адресат капсулы (маршрут выбирается при отправке).
+    dst: NodeId,
     pkt: Vec<u8>,
 }
 
@@ -290,6 +297,11 @@ impl Daemon {
         self.credits.balance(self.node.id, peer)
     }
 
+    /// Число прямых соседей (сессий).
+    pub fn sessions_len(&self) -> usize {
+        self.sessions.len()
+    }
+
     /// Число неподтверждённых пакетов (по всем пирам).
     pub fn unacked_len(&self) -> usize {
         self.unacked.len()
@@ -318,18 +330,81 @@ impl Daemon {
 
     /// Отправить пиру свою Capability по защищённому каналу.
     pub fn send_my_cap(&mut self, peer_id: NodeId) -> Result<(), DaemonErr> {
-        let Some(addr) = self.sessions.get(&peer_id).copied() else {
-            return Err(DaemonErr::NoTunnel);
-        };
         let cap = self.issue_tunnel_cap()?;
         let mut m = Vec::with_capacity(1 + CAP_WIRE_LEN);
         m.push(MSG_CAP);
         m.extend_from_slice(&encode_cap(&cap));
         let pkt = self.node.send_secured(peer_id, &m)?;
+        self.route_out(&pkt, peer_id)
+    }
+
+    /// Отправка сырых байт пиру с маршрутизацией (прямо или через транзит).
+    /// Нужна для хэндшейка через релей: hello/accept не имеют L2-конверта.
+    pub fn route_to(&mut self, pkt: &[u8], dst: NodeId) -> Result<(), DaemonErr> {
+        self.route_out(pkt, dst)
+    }
+
+    /// XOR-дистанция между адресами (Kademlia-метрика) — выбор следующего хопа.
+    pub fn xor_distance(a: NodeId, b: NodeId) -> u64 {
+        let mut d = [0u8; 8];
+        for i in 0..8 {
+            d[i] = a[i] ^ b[i];
+        }
+        u64::from_be_bytes(d)
+    }
+
+    /// Следующий хоп к узлу: среди прямых соседей — ближайший по XOR.
+    /// MVP-таблица: соседи = установленные сессии; O(N соседей) на выбор.
+    fn next_hop(&self, dst: NodeId) -> Option<NodeId> {
+        self.sessions
+            .keys()
+            .copied()
+            .filter(|k| *k != dst)
+            .min_by_key(|k| Self::xor_distance(*k, dst))
+    }
+
+    /// Прямая отправка соседу (адрес из таблицы сессий).
+    fn send_direct(&mut self, pkt: &[u8], to: NodeId) -> Result<(), DaemonErr> {
+        let addr = *self.sessions.get(&to).ok_or(DaemonErr::NoTunnel)?;
         self.carrier
-            .send_to(&pkt, addr)
+            .send_to(pkt, addr)
             .map_err(|e| DaemonErr::Io(e.to_string()))?;
         Ok(())
+    }
+
+    /// Маршрутизация: прямой сосед — как есть; иначе relay-кадр к следующему хопу.
+    /// Содержимое для транзита непрозрачно: вложенный конверт уже зашифрован
+    /// ключами конечных сторон.
+    fn route_out(&mut self, pkt: &[u8], dst: NodeId) -> Result<(), DaemonErr> {
+        self.route_with_ttl(pkt, dst, RELAY_TTL)
+    }
+
+    fn route_with_ttl(&mut self, pkt: &[u8], dst: NodeId, ttl: u8) -> Result<(), DaemonErr> {
+        // локальный трафик прямому соседу идёт без обёртки (это честный прямой путь)
+        if self.sessions.contains_key(&dst) {
+            return self.send_direct(pkt, dst);
+        }
+        self.relay_forward(pkt, dst, ttl)
+    }
+
+    /// Транзитная пересылка: обёртка СОХРАНЯЕТСЯ даже на последнем хопе —
+    /// получатель должен знать, что путь непрямой (не запоминать «соседа» по транзиту).
+    fn relay_forward(&mut self, pkt: &[u8], dst: NodeId, ttl: u8) -> Result<(), DaemonErr> {
+        if ttl == 0 {
+            return Err(DaemonErr::BadMsg);
+        }
+        let nh = if self.sessions.contains_key(&dst) {
+            dst
+        } else {
+            self.next_hop(dst).ok_or(DaemonErr::NoTunnel)?
+        };
+        let mut m = Vec::with_capacity(11 + pkt.len());
+        m.push(MSG_RELAY);
+        m.push(ttl);
+        m.extend_from_slice(&dst);
+        m.extend_from_slice(pkt);
+        let np = self.node.send_secured(nh, &m)?;
+        self.send_direct(&np, nh)
     }
 
     /// Отправка капсулы пиру (единый путь: права, кредиты, ретрансмиты).
@@ -353,17 +428,15 @@ impl Daemon {
         msg.push(MSG_DATA);
         msg.extend_from_slice(&inner);
         let pkt = self.node.send_secured(peer_id, &msg)?;
-        let peer_addr = t.peer_addr;
-        self.carrier
-            .send_to(&pkt, peer_addr)
-            .map_err(|e| DaemonErr::Io(e.to_string()))?;
+        let seq = t.seq;
+        self.route_out(&pkt, peer_id)?;
         self.unacked.push_back(Unacked {
             peer_id,
-            seq: t.seq,
+            seq,
             sent_at: self.clock_ms,
             tries: 0,
             cost,
-            peer_addr,
+            dst: peer_id,
             pkt,
         });
         Ok(())
@@ -488,9 +561,8 @@ impl Daemon {
         }
         let retx = resend.len();
         for u in &resend {
-            self.carrier
-                .send_to(&u.pkt, u.peer_addr)
-                .map_err(|e| DaemonErr::Io(e.to_string()))?;
+            let (pkt, dst) = (u.pkt.clone(), u.dst);
+            self.route_out(&pkt, dst)?;
         }
         self.unacked.extend(resend);
         self.unacked.extend(keep);
@@ -502,7 +574,6 @@ impl Daemon {
             acked.entry(pid).or_default().push(seq);
         }
         for (pid, seqs) in acked {
-            let Some(&addr) = self.sessions.get(&pid) else { continue };
             let mut body = Vec::with_capacity(2 + seqs.len() * 8);
             body.push(MSG_ACK);
             body.push(seqs.len().min(255) as u8);
@@ -510,9 +581,8 @@ impl Daemon {
                 body.extend_from_slice(&s.to_be_bytes());
             }
             let pkt = self.node.send_secured(pid, &body)?;
-            self.carrier
-                .send_to(&pkt, addr)
-                .map_err(|e| DaemonErr::Io(e.to_string()))?;
+            // нет маршрута — ACK не уходит (пир ретранслирует сам)
+            let _ = self.route_out(&pkt, pid);
         }
         Ok(retx)
     }
@@ -527,6 +597,21 @@ impl Daemon {
         my: &nosi_l2_mesh::Identity,
         allow_tofu: bool,
     ) -> Result<Handle, DaemonErr> {
+        self.hd(pkt, from, tun, catalog, my, allow_tofu, 0)
+    }
+
+    /// Внутренний диспетчер; depth>0 — датаграмма пришла транзитом (не прямой сосед).
+    #[allow(clippy::too_many_arguments)]
+    fn hd(
+        &mut self,
+        pkt: &[u8],
+        from: PeerAddr,
+        tun: &mut dyn TunPort,
+        catalog: &mut nosi_l2_mesh::RealCatalog,
+        my: &nosi_l2_mesh::Identity,
+        allow_tofu: bool,
+        depth: u8,
+    ) -> Result<Handle, DaemonErr> {
         // подписанный хэндшейк v2 — сырое сообщение без защиты L2
         if pkt.len() == nosi_l2_mesh::H2_LEN {
             if &pkt[0..2] == b"H2" {
@@ -536,7 +621,9 @@ impl Daemon {
                 let (pid, reply) =
                     nosi_l2_mesh::handshake2::on_hello2(&mut self.node, my, catalog, pkt)?;
                 self.register_peer_owner(catalog, pid);
-                self.sessions.insert(pid, from);
+                if depth == 0 {
+                    self.sessions.insert(pid, from);
+                }
                 return Ok(Handle::Hello { reply, peer: pid });
             }
             if &pkt[0..2] == b"A2" {
@@ -545,7 +632,9 @@ impl Daemon {
                 self.pin_or_tofu(catalog, pid, ed, x, allow_tofu)?;
                 nosi_l2_mesh::handshake2::on_accept2(&mut self.node, my, catalog, pid, pkt)?;
                 self.register_peer_owner(catalog, pid);
-                self.sessions.insert(pid, from);
+                if depth == 0 {
+                    self.sessions.insert(pid, from);
+                }
                 return Ok(Handle::Accept { peer: pid });
             }
         }
@@ -555,11 +644,32 @@ impl Daemon {
             return Err(DaemonErr::Capsule(CapsuleErr::Truncated));
         }
         match inner[0] {
+            MSG_RELAY => {
+                // [MSG_RELAY][ttl][dst u64][вложенная датаграмма]; вложенного relay нет
+                if depth >= 1 || inner.len() < 11 {
+                    return Err(DaemonErr::BadMsg);
+                }
+                let ttl = inner[1];
+                if ttl == 0 {
+                    return Err(DaemonErr::BadMsg);
+                }
+                let dst: NodeId = inner[2..10].try_into().unwrap();
+                let body = &inner[10..];
+                if dst == self.node.id {
+                    // я — конечный адресат: вложенная датаграмма обрабатывается как входящая
+                    self.hd(body, from, tun, catalog, my, allow_tofu, depth + 1)
+                } else {
+                    self.relay_forward(body, dst, ttl - 1)?;
+                    Ok(Handle::Relayed)
+                }
+            }
             MSG_CAP => {
                 let cap = decode_cap(&inner[1..])?;
                 self.register_peer_owner(catalog, src);
                 self.establish_out(src, from, cap, DEFAULT_GRANT);
-                self.sessions.insert(src, from);
+                if depth == 0 {
+                    self.sessions.insert(src, from);
+                }
                 Ok(Handle::CapReceived { peer: src })
             }
             MSG_DATA => {
@@ -1571,6 +1681,126 @@ mod tests {
             got_resp = da.take_http_resp_for(db.node.id, 11);
         }
         assert_eq!(got_resp.unwrap(), resp);
+    }
+
+    /// Транзитная цепь A—B—C (M5 ч.3): B — релей, у A и C нет прямого канала.
+    /// Подписанный хэндшейк, CAP-обмен и HTTP-обмен идут НАСКВОЗЬ транзита;
+    /// релей пересылает непрозрачные конверты, содержимого он не видит.
+    #[test]
+    fn relay_chain_a_b_c_http() {
+        fn ic() -> nosi_l2_mesh::Identity {
+            nosi_l2_mesh::Identity::from_seed([33u8; 32])
+        }
+        let da = Daemon::new(MeshNode::from_identity(ia()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        let db = Daemon::new(MeshNode::from_identity(ib()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        let dc = Daemon::new(MeshNode::from_identity(ic()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        // прямые сессии: A—B и C—B
+        let (mut da, mut db) = handshake_pair(da, db);
+        let (mut dc, mut db) = handshake_pair(dc, db);
+        let (id_a, id_c) = (da.node.id, dc.node.id);
+        // handshake_pair ставит серверной стороне фиктивный адрес — транзитному B
+        // нужны настоящие адреса соседей
+        db.peer_session(id_a, da.carrier.local_addr().unwrap());
+        db.peer_session(id_c, dc.carrier.local_addr().unwrap());
+        let mut tun = FakeTun::new();
+        let mut cat_a = RealCatalog::new();
+        let mut cat_b = RealCatalog::new();
+        let mut cat_c = RealCatalog::new();
+
+        // дренаж трёх узлов до дедлайна (управляемые часы/тики, детерминированно)
+        fn pump(
+            da: &mut Daemon,
+            db: &mut Daemon,
+            dc: &mut Daemon,
+            tun: &mut FakeTun,
+            cat_a: &mut RealCatalog,
+            cat_b: &mut RealCatalog,
+            cat_c: &mut RealCatalog,
+            ids: (&nosi_l2_mesh::Identity, &nosi_l2_mesh::Identity, &nosi_l2_mesh::Identity),
+            deadline: Instant,
+        ) {
+            while Instant::now() < deadline {
+                loop {
+                    let Some((pkt, from)) = da.carrier.try_recv() else { break };
+                    let _ = da.handle_datagram(&pkt, from, tun, cat_a, ids.0, true);
+                }
+                let _ = da.tick();
+                loop {
+                    let Some((pkt, from)) = db.carrier.try_recv() else { break };
+                    if let Err(e) = db.handle_datagram(&pkt, from, tun, cat_b, ids.1, true) {
+                        eprintln!("[dbg] Bp err: {e}");
+                    }
+                }
+                let _ = db.tick();
+                loop {
+                    let Some((pkt, from)) = dc.carrier.try_recv() else { break };
+                    if let Err(e) = dc.handle_datagram(&pkt, from, tun, cat_c, ids.2, true) {
+                        eprintln!("[dbg] Cp err: {e}");
+                    }
+                }
+                let _ = dc.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        // 1) hello A→C через B; B возвращает Handle::Hello с reply (accept от C)
+        let hello = nosi_l2_mesh::handshake2::hello2(&ia());
+        da.route_to(&hello, id_c).expect("hello в релей");
+        let accept = {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut found = None;
+            while Instant::now() < deadline && found.is_none() {
+                // B — транзит: пересылает relay-кадр дальше
+                while let Some((pkt, from)) = db.carrier.try_recv() {
+                    let _ = db.handle_datagram(&pkt, from, &mut tun, &mut cat_b, &ib(), true);
+                }
+                while let Some((pkt, from)) = da.carrier.try_recv() {
+                    let _ = da.handle_datagram(&pkt, from, &mut tun, &mut cat_a, &ia(), true);
+                }
+                // C — конечный адресат: здесь рождается accept (reply)
+                while let Some((pkt, from)) = dc.carrier.try_recv() {
+                    if let Ok(Handle::Hello { reply, peer }) =
+                        dc.handle_datagram(&pkt, from, &mut tun, &mut cat_c, &ic(), true)
+                    {
+                        assert_eq!(peer, id_a);
+                        found = Some(reply);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            found.expect("accept от C не получен")
+        };
+
+        // 2) accept домой A (тоже через B) — устанавливается сессия A↔C
+        dc.route_to(&accept, id_a).expect("accept в релей");
+        pump(&mut da, &mut db, &mut dc, &mut tun, &mut cat_a, &mut cat_b, &mut cat_c,
+             (&ia(), &ib(), &ic()), Instant::now() + Duration::from_millis(400));
+
+        // CAP-обмен транзитом в обе стороны
+        da.send_my_cap(id_c).expect("cap A→C через релей");
+        pump(&mut da, &mut db, &mut dc, &mut tun, &mut cat_a, &mut cat_b, &mut cat_c,
+             (&ia(), &ib(), &ic()), Instant::now() + Duration::from_millis(400));
+        dc.send_my_cap(id_a).expect("cap C→A через релей");
+        pump(&mut da, &mut db, &mut dc, &mut tun, &mut cat_a, &mut cat_b, &mut cat_c,
+             (&ia(), &ib(), &ic()), Instant::now() + Duration::from_millis(400));
+        assert!(da.tunnel_ready() && dc.tunnel_ready(), "туннели через релей не установлены");
+
+        // 3) HTTP A→C и C→A целиком через транзит B
+        da.send_http(id_c, HTTP_REQ, 77, &http_get_request("/relayed.html")).unwrap();
+        pump(&mut da, &mut db, &mut dc, &mut tun, &mut cat_a, &mut cat_b, &mut cat_c,
+             (&ia(), &ib(), &ic()), Instant::now() + Duration::from_millis(500));
+        let (peer, id, req) = dc.take_http_req().expect("запрос не дошёл через транзит");
+        assert_eq!((peer, id), (id_a, 77));
+        assert_eq!(parse_request_path(&req).as_deref(), Some("/relayed.html"));
+
+        let resp = http_response("200 OK", b"through the relay");
+        dc.send_http(id_a, HTTP_RESP, 77, &resp).unwrap();
+        pump(&mut da, &mut db, &mut dc, &mut tun, &mut cat_a, &mut cat_b, &mut cat_c,
+             (&ia(), &ib(), &ic()), Instant::now() + Duration::from_millis(500));
+        let got = da.take_http_resp_for(id_c, 77).expect("ответ не дошёл через транзит");
+        assert_eq!(got, resp);
+        // B — транзит: у него сессии только с соседями A и C, туннеля «A↔C» нет
+        assert_eq!(db.sessions_len(), 2);
     }
 
     /// Повторная установка туннеля для того же пира не сбрасывает seq (иначе приём
