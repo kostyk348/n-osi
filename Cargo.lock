@@ -225,6 +225,7 @@ dependencies = [
  "nosi-eth",
  "nosi-l2-mesh",
  "nosi-l3-capsule",
+ "nosi-l5-surface",
  "nosi-tun",
 ]
 

@@ -10,3 +10,6 @@ nosi-l3-capsule = { path = "../nosi-l3-capsule" }
 nosi-carrier = { path = "../nosi-carrier" }
 nosi-eth = { path = "../nosi-eth" }
 nosi-tun = { path = "../nosi-tun" }
+
+[dev-dependencies]
+nosi-l5-surface = { path = "../nosi-l5-surface" }

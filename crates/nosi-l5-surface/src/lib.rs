@@ -202,6 +202,31 @@ impl SceneGraph {
         self.ids.iter().position(|&i| i == id)
     }
 
+    /// Хэш состояния реплики (FNV-1a по ids/координатам/текстам): две реплики,
+    /// применившие один набор дельт в разном порядке, обязаны совпасть.
+    pub fn state_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |b: u8| {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        };
+        for i in 0..self.ids.len() {
+            for b in self.ids[i].to_be_bytes() {
+                mix(b);
+            }
+            for b in self.x[i].to_be_bytes() {
+                mix(b);
+            }
+            for b in self.y[i].to_be_bytes() {
+                mix(b);
+            }
+            for b in self.texts[i].as_bytes() {
+                mix(*b);
+            }
+        }
+        h
+    }
+
     /// Дельта позиции: ровно 22 байта `[tag 1][id u32 4][FIELD_POS 1][x i64 8][y i64 8]`.
     /// Мировые координаты 64-битные: холст не ограничен 32 км.
     pub fn set_pos(&mut self, id: u32, x: i64, y: i64) -> Option<Vec<u8>> {

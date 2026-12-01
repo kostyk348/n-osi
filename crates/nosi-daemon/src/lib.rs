@@ -30,6 +30,10 @@ pub const HTTP_RESP: u8 = 2;
 pub const HTTP_CHUNK: usize = 60_000;
 /// TTL частично собранного HTTP-сообщения: неполные чанки старше — мусор, вычищается тиком.
 pub const HTTP_PARTIAL_TTL_MS: u64 = 10_000;
+
+/// Шина сцены L5: подписанные дельты SceneGraph (SCHEMA_SCENE) — тот же путь
+/// прав/кредитов/ретрансмиссий, что у IP и HTTP. Формат дельты — nosi-l5-surface.
+pub const SCENE_DELTA: u8 = 0x10;
 /// Границы адаптивного ретрансли-таймаута.
 pub const RETX_MIN_MS: u64 = 100;
 pub const RETX_MAX_MS: u64 = 2000;
@@ -278,6 +282,8 @@ pub struct Daemon {
     pub loss_dropped: u64,
     /// Входящие HTTP-запросы моста (серверная сторона): (пир, id, данные).
     http_req_in: std::collections::VecDeque<(NodeId, u64, Vec<u8>)>,
+    /// Дельты сцены от пиров: (автор, seq автора, байты дельты).
+    scene_in: std::collections::VecDeque<(NodeId, u64, Vec<u8>)>,
     /// Входящие HTTP-ответы моста (клиентская сторона): (пир, id, данные).
     http_resp_in: std::collections::VecDeque<(NodeId, u64, Vec<u8>)>,
     /// Частично собранные HTTP-чанки: (пир, kind, id) → (первый_чанк_мс, total, части).
@@ -316,6 +322,7 @@ impl Daemon {
             max_retx: 3,
             loss_dropped: 0,
             http_req_in: Default::default(),
+            scene_in: Default::default(),
             http_resp_in: Default::default(),
             http_partial: Default::default(),
         }
@@ -581,6 +588,17 @@ impl Daemon {
             self.send_capsule(peer_id, SCHEMA_HTTP, payload)?;
         }
         Ok(())
+    }
+
+    /// Шина сцены: отправить дельту SceneGraph пиру (авторский `seq` — для
+    /// упорядочивания и отбрасывания повторов на стороне сцены).
+    pub fn send_scene(&mut self, peer_id: NodeId, seq: u64, delta: &[u8]) -> Result<(), DaemonErr> {
+        self.send_http(peer_id, SCENE_DELTA, seq, delta)
+    }
+
+    /// Шина сцены: забрать следующую дельту от пиров.
+    pub fn take_scene(&mut self) -> Option<(NodeId, u64, Vec<u8>)> {
+        self.scene_in.pop_front()
     }
 
     /// Серверная сторона моста: забрать входящий HTTP-запрос (пир, id, данные).
@@ -856,6 +874,7 @@ impl Daemon {
                             match kind {
                                 HTTP_REQ => self.http_req_in.push_back((src, id, full)),
                                 HTTP_RESP => self.http_resp_in.push_back((src, id, full)),
+                                SCENE_DELTA => self.scene_in.push_back((src, id, full)),
                                 _ => return Err(DaemonErr::BadMsg),
                             }
                         }
@@ -2168,5 +2187,71 @@ mod tests {
         }
         assert!(saw_cap);
         assert!(db.tunnel_ready());
+    }
+
+    /// M4: дельты сцены идут по стеку N-OSI как L3-капсулы (SCHEMA_SCENE).
+    /// Две реплики применяют один поток дельт и сходятся по state_hash —
+    /// проверка, на которой держится вся репликация L5.
+    #[test]
+    fn scene_deltas_converge_over_daemon() {
+        use nosi_l5_surface::SceneGraph;
+
+        let da = Daemon::new(MeshNode::from_identity(ia()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        let db = Daemon::new(MeshNode::from_identity(ib()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        let addr_a = da.carrier.local_addr().unwrap();
+        let addr_b = db.carrier.local_addr().unwrap();
+        let (mut da, mut db) = handshake_pair(da, db);
+        da.establish_out(db.node.id, addr_b, db.issue_tunnel_cap().unwrap(), 1_000_000);
+        db.establish_out(da.node.id, addr_a, da.issue_tunnel_cap().unwrap(), 1_000_000);
+        da.peer_session(db.node.id, addr_b);
+        db.peer_session(da.node.id, addr_a);
+
+        let mut cat_a = RealCatalog::new();
+        cat_a.register(ib().ed_pub_bytes(), ib().x_pub.to_bytes(), "b");
+        let mut cat_b = RealCatalog::new();
+        cat_b.register(ia().ed_pub_bytes(), ia().x_pub.to_bytes(), "a");
+        let mut tun_dummy = FakeTun::new();
+
+        // одинаковые стартовые реплики сцены
+        let mut sa = SceneGraph::new();
+        let mut sb = SceneGraph::new();
+        for (id, x, y, t) in [(1u32, 20i64, 60i64, "PUMP 1  RUNNING"), (2, 20, 94, "PRESSURE 4.6 BAR")] {
+            sa.add(id, x, y, t);
+            sb.add(id, x, y, t);
+        }
+        assert_eq!(sa.state_hash(), sb.state_hash());
+
+        // автор двигает окно 2 три раза; каждая дельта — отдельная капсула
+        let path = [(300i64, 150i64), (420, 210), (640, 260)];
+        let mut sent = 0usize;
+        for (seq, (x, y)) in path.iter().enumerate() {
+            let d = sa.set_pos(2, *x, *y).unwrap();
+            assert_eq!(d.len(), 22);
+            da.send_scene(db.node.id, seq as u64 + 1, &d).unwrap();
+            sent += 1;
+        }
+
+        // приёмник собирает дельты и применяет их по seq автора
+        let mut got: Vec<(u64, Vec<u8>)> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && got.len() < sent {
+            if let Some((pkt, from)) = db.carrier.try_recv() {
+                let _ = db.handle_datagram(&pkt, from, &mut tun_dummy, &mut cat_b, &ib(), false);
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            while let Some((peer, seq, d)) = db.take_scene() {
+                assert_eq!(peer, da.node.id);
+                got.push((seq, d));
+            }
+        }
+        assert_eq!(got.len(), sent, "все дельты доехали");
+        got.sort_by_key(|(seq, _)| *seq);
+        for (_, d) in &got {
+            sb.apply_delta(d).unwrap();
+        }
+
+        assert_eq!((sb.x[1], sb.y[1]), (640, 260), "приёмник видит финальную позицию");
+        assert_eq!(sa.state_hash(), sb.state_hash(), "реплики сошлись");
     }
 }
