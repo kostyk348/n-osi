@@ -175,6 +175,10 @@ mod linux {
         };
         let mut catalog = RealCatalog::new();
         let mut sent_cap = false;
+        // кому уже отправили свою Capability (по пиру — не глобальный флаг:
+        // иначе мультипир ломается, а безусловная отправка в ответ на CAP
+        // даёт бесконечный пинг-понг CAP↔CAP)
+        let mut caps_sent: std::collections::HashSet<[u8; 8]> = std::collections::HashSet::new();
         // цель HELLO: в eth-режиме — широковещательный MAC (все узлы N-OSI в домене)
         let hello_target: Option<PeerAddr> = match &eth_iface {
             Some(_) => Some(PeerAddr::Eth(nosi_eth::BROADCAST)),
@@ -209,7 +213,9 @@ mod linux {
                 }
                 Ok(Handle::Accept { peer }) => {
                     println!("handshake: ACCEPT от {:016x}, отправляю свою Capability", u64::from_be_bytes(peer));
-                    let _ = d.send_my_cap(peer);
+                    if caps_sent.insert(peer) {
+                        let _ = d.send_my_cap(peer);
+                    }
                     if let Some(addr) = bridge.take() {
                         if !bridge_started {
                             bridge_started = true;
@@ -222,7 +228,10 @@ mod linux {
                 Ok(Handle::CapReceived { peer }) => {
                     sent_cap = true;
                     println!("туннель готов: Capability от {:016x} подтверждена", u64::from_be_bytes(peer));
-                    let _ = d.send_my_cap(peer);
+                    // отвечаем своей Capability ровно один раз на пира (анти-петля)
+                    if caps_sent.insert(peer) {
+                        let _ = d.send_my_cap(peer);
+                    }
                 }
                 Ok(_) => {}
                 Err(e) => eprintln!("обработка: {e}"),
