@@ -64,6 +64,7 @@ served through the encrypted overlay and a cable with zero IP addresses.
 | 👥 **Multi-peer daemon**: many peers, addressed replies, per-peer request ids | test: B and C with the same req_id receive their own content |
 | 📦 **Chunking**: responses >64 KB | 200 KB reassembled bit-exact |
 | 🧹 Hygiene: partial-HTTP TTL, adaptive timeout | tests |
+| 📏 **Length normalization**: capsules padded to buckets (128…1400, then ×1024) — sizes do not reveal content | test: envelopes from buckets, payload bit-exact |
 | 🔌 **raw‑Ethernet**: a LAN **with no IP at all** (EtherType 0x88B5, AF_PACKET) | CI: veth pair, `inet` on the cable = 0 |
 | 🧩 Medium agnosticism: `PeerAddr = udp://… | eth://…` | one daemon over both |
 | 📊 **Web dashboard** (`--ui`): live node state | screenshots below |
