@@ -117,16 +117,25 @@ jobs:
           set -e
           KEY_A=$(openssl rand -hex 32)
           KEY_B=$(openssl rand -hex 32)
-          ./target/release/nosi-tund --no-tun --bind 127.0.0.1:40819             --key-hex "$KEY_A" --serve site-demo --ui 127.0.0.1:8101 --tofu > a.log 2>&1 &
+          ./target/release/nosi-tund --no-tun --bind 127.0.0.1:40819 --key-hex $KEY_A --serve site-demo --ui 127.0.0.1:8101 --tofu > a.log 2>&1 &
           A=$!
           sleep 2
-          ./target/release/nosi-tund --no-tun --bind 127.0.0.1:40820             --key-hex "$KEY_B" --peer 127.0.0.1:40819 --tofu --bridge 127.0.0.1:8080 > b.log 2>&1 &
+          ./target/release/nosi-tund --no-tun --bind 127.0.0.1:40820 --key-hex $KEY_B --peer 127.0.0.1:40819 --tofu --bridge 127.0.0.1:8080 > b.log 2>&1 &
           B=$!
+          trap 'kill $A $B 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS --max-time 3 http://127.0.0.1:8101/status.json 2>/dev/null | grep -q 'tunnels.:1'; then
+              echo tunnel-up-after-${i}s
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS --max-time 3 http://127.0.0.1:8101/status.json | grep -q 'tunnels.:1' || {
+            echo tunnel-not-up; echo ---a.log; cat a.log; echo ---b.log; cat b.log; exit 1; }
           for i in $(seq 1 30); do
             if curl -fsS --max-time 5 http://127.0.0.1:8080/ -o page.html; then break; fi
             sleep 1
           done
-          grep -q "<!doctype html" page.html || { echo "--- a.log"; cat a.log; echo "--- b.log"; tail -30 b.log; exit 1; }
-          curl -fsS http://127.0.0.1:8101/status.json | grep -q '"tunnels":1' || { echo "нет туннеля"; exit 1; }
-          kill $A $B || true
-          echo "страница получена по N-OSI: $(wc -c < page.html) байт"
+          grep -qi doctype page.html || {
+            echo ---a.log; cat a.log; echo ---b.log; cat b.log; exit 1; }
+          echo page-delivered-over-nosi-bytes: $(wc -c < page.html)
