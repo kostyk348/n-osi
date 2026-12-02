@@ -7,7 +7,9 @@
 Cryptographic identity · owner‑signed capabilities · credit flow control · deterministic compute · sandboxed UI
 
 [![CI](https://github.com/kostyk348/n-osi/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/n-osi/actions/workflows/ci.yml)
-![tests](https://img.shields.io/badge/tests-71%20passed-37e0b0)
+![tests](https://img.shields.io/badge/tests-73%20passed-37e0b0)
+![ci jobs](https://img.shields.io/badge/CI%20jobs-9-2f81f7)
+[![pages](https://img.shields.io/badge/site-kostyk348.github.io%2Fn--osi-0093a5)](https://kostyk348.github.io/n-osi/)
 ![layers](https://img.shields.io/badge/layers-L1…L5-6aa9ff)
 ![transport](https://img.shields.io/badge/transport-UDP%20%C2%B7%20raw--Ethernet-ffb454)
 ![license](https://img.shields.io/badge/license-AGPL--3.0-ff5d6c)
@@ -33,7 +35,7 @@ git clone https://github.com/kostyk348/n-osi && cd n-osi && cargo build --releas
 nosi.cmd
 ```
 
-Ключ узла создаётся сам, `--config nosi.toml` берёт настройки из файла, `--doctor` проверит
+Ключ узла создаётся сам, `nosi-tund --version` покажет версию, `--config nosi.toml` берёт настройки из файла, `--doctor` проверит
 окружение, `--help` покажет флаги. `./scripts/install.sh` ставит бинарь в PATH и systemd-юнит.
 Подробнее — [`docs/QUICKSTART.md`](docs/QUICKSTART.md).
 

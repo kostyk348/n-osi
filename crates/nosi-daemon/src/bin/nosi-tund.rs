@@ -247,6 +247,10 @@ ui = "127.0.0.1:8099"
                     help();
                     return;
                 }
+                "--version" | "-V" => {
+                    println!("nosi-tund {} (N-OSI)", env!("CARGO_PKG_VERSION"));
+                    return;
+                }
                 "--doctor" => doctor_mode = true,
                 other => die(&format!("неизвестный аргумент {other}; см. --help")),
             }
@@ -451,6 +455,7 @@ ui = "127.0.0.1:8099"
                                                 браузер → N-OSI-сервер пира
   nosi-tund --init [nosi.toml]                  создать конфиг со свежим ключом
   nosi-tund --config nosi.toml                  запустить из конфига (флаги перекрывают)
+  nosi-tund --version                           версия бинаря
   nosi-tund --doctor                            проверить окружение
   nosi-tund --help                              эта страница
 
