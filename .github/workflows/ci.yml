@@ -149,6 +149,7 @@ jobs:
 
   win-e2e:
     # «Скачал и запустил» на Windows: узел стартует, панель отвечает, конфиг парсится.
+    # Пути — через прямые слэши: PowerShell их понимает, а YAML не ломается на \n.
     runs-on: windows-latest
     timeout-minutes: 12
     steps:
@@ -159,11 +160,10 @@ jobs:
       - name: node runs on Windows over UDP
         shell: pwsh
         run: |
+          $exe = './target/release/nosi-tund.exe'
           $key = -join ((1..32) | ForEach-Object { '{0:x2}' -f (Get-Random -Max 256) })
-          $proc = Start-Process -FilePath .	argetelease
-osi-tund.exe -PassThru -ArgumentList @(
-            '--no-tun','--bind','127.0.0.1:40851','--key-hex',$key,
-            '--ui','127.0.0.1:8191','--serve','site-demo')
+          $argsList = @('--no-tun','--bind','127.0.0.1:40851','--key-hex',$key,'--ui','127.0.0.1:8191','--serve','site-demo')
+          $proc = Start-Process -FilePath $exe -PassThru -ArgumentList $argsList
           $status = $null
           for ($i = 0; $i -lt 30; $i++) {
             try { $status = Invoke-RestMethod -Uri 'http://127.0.0.1:8191/status.json' -TimeoutSec 2; break }
@@ -182,9 +182,7 @@ osi-tund.exe -PassThru -ArgumentList @(
       - name: config file works on Windows
         shell: pwsh
         run: |
-          .	argetelease
-osi-tund.exe --init nosi-test.toml
+          ./target/release/nosi-tund.exe --init nosi-test.toml
           if (-not (Select-String -Path nosi-test.toml -Pattern 'key_hex' -Quiet)) { throw 'config has no key' }
-          .	argetelease
-osi-tund.exe --doctor --config nosi-test.toml
+          ./target/release/nosi-tund.exe --doctor --config nosi-test.toml
           if ($LASTEXITCODE -ne 0) { throw "doctor failed: $LASTEXITCODE" }
