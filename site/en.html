@@ -134,9 +134,13 @@ cargo build --release -p nosi-daemon
 <span class="c"># Windows: same, no TUN needed</span>
 nosi.cmd
 
-<span class="c"># environment check and help</span>
-nosi.cmd --doctor
-nosi-tund --help
+<span class="c"># a config file instead of flags, plus an env check</span>
+nosi-tund --init            <span class="c"># writes nosi.toml with a fresh key</span>
+nosi-tund --config nosi.toml
+nosi-tund --doctor --config nosi.toml
+
+<span class="c"># install into PATH and run as a service</span>
+sudo ./scripts/install.sh
 
 <span class="c"># two machines: A serves a directory, B fetches it</span>
 ./scripts/nosi-start.sh --serve ./site --tofu
