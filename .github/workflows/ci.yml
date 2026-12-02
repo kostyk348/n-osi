@@ -101,3 +101,32 @@ jobs:
           curl -s http://127.0.0.1:18080/ | grep 'N-OSI site served through the overlay'
           curl -s -o /dev/null -w 'HTTP %{http_code}\n' http://127.0.0.1:18080/missing.html | grep 404
           pkill -f nosi-tund || true
+
+  bridge-e2e:
+    # Две машины на одном раннере: узел A отдаёт каталог, узел B забирает страницу
+    # через N-OSI и локальный мост. Root не нужен — работает и без TUN.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: build
+        run: cargo build --release -p nosi-daemon
+      - name: http over N-OSI between two nodes
+        run: |
+          set -e
+          KEY_A=$(openssl rand -hex 32)
+          KEY_B=$(openssl rand -hex 32)
+          ./target/release/nosi-tund --no-tun --bind 127.0.0.1:40819             --key-hex "$KEY_A" --serve site-demo --ui 127.0.0.1:8101 --tofu > a.log 2>&1 &
+          A=$!
+          sleep 2
+          ./target/release/nosi-tund --no-tun --bind 127.0.0.1:40820             --key-hex "$KEY_B" --peer 127.0.0.1:40819 --tofu --bridge 127.0.0.1:8080 > b.log 2>&1 &
+          B=$!
+          for i in $(seq 1 30); do
+            if curl -fsS --max-time 5 http://127.0.0.1:8080/ -o page.html; then break; fi
+            sleep 1
+          done
+          grep -q "<!doctype html" page.html || { echo "--- a.log"; cat a.log; echo "--- b.log"; tail -30 b.log; exit 1; }
+          curl -fsS http://127.0.0.1:8101/status.json | grep -q '"tunnels":1' || { echo "нет туннеля"; exit 1; }
+          kill $A $B || true
+          echo "страница получена по N-OSI: $(wc -c < page.html) байт"

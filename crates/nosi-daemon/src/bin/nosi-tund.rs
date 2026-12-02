@@ -8,26 +8,23 @@
 //!   ip addr add 10.66.0.1/30 dev nosi0 && ip link set nosi0 mtu 1400 up
 
 fn main() {
-    #[cfg(target_os = "linux")]
-    linux::run();
-    #[cfg(not(target_os = "linux"))]
-    {
-        eprintln!("nosi-tund: требуется Linux (TUN-интерфейс)");
-        std::process::exit(1);
-    }
+    node::run();
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
+mod node {
     use std::net::SocketAddr;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    #[cfg(target_os = "linux")]
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use nosi_carrier::{EthMedium, PeerAddr, UdpCarrier};
+    use nosi_carrier::{PeerAddr, UdpCarrier};
+    #[cfg(target_os = "linux")]
+    use nosi_carrier::EthMedium;
     use nosi_daemon::{Daemon, Handle, TunPort};
     use nosi_l2_mesh::{handshake2, Identity, MeshNode, RealCatalog};
+    #[cfg(target_os = "linux")]
     use nosi_tun::tun::TunDevice;
 
     /// Виртуальный MAC узла из его адреса: локально-администрируемый (0x02).
@@ -35,11 +32,16 @@ mod linux {
         [id[0] | 0x02, id[1], id[2], id[3], id[4], id[5]]
     }
 
-    /// Адаптер TUN под порт демона.
+    /// Адаптер TUN под порт демона (только Linux).
+    #[cfg(target_os = "linux")]
     struct TunWrap {
         t: TunDevice,
     }
 
+    #[cfg(target_os = "linux")]
+    unsafe impl Send for TunWrap {}
+
+    #[cfg(target_os = "linux")]
     impl TunPort for TunWrap {
         fn read_out(&mut self) -> Option<Vec<u8>> {
             let mut buf = vec![0u8; 65535];
@@ -64,7 +66,39 @@ mod linux {
         b.try_into().ok()
     }
 
+    /// TUN-хэндл: на Linux настоящий, на прочих ОС — заглушка (режим UDP).
+    struct TunHandle {
+        #[cfg(target_os = "linux")]
+        t: TunDevice,
+    }
+
+    impl TunHandle {
+        #[cfg(target_os = "linux")]
+        fn name(&self) -> &str {
+            self.t.name()
+        }
+        #[cfg(not(target_os = "linux"))]
+        fn name(&self) -> &str {
+            "(нет)"
+        }
+        /// Новый читатель/писатель TUN (dup fd).
+        fn reader(&self) -> Box<dyn TunPort + Send> {
+            #[cfg(target_os = "linux")]
+            {
+                Box::new(TunWrap {
+                    t: self.t.dup_for_read().expect("dup TUN fd"),
+                })
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Box::new(NullTun)
+            }
+        }
+    }
+
     struct NullTun;
+    // Порты TUN живут в своих потоках: Send обязателен для Box<dyn TunPort>.
+    unsafe impl Send for NullTun {}
 
     impl TunPort for NullTun {
         fn read_out(&mut self) -> Option<Vec<u8>> {
@@ -84,6 +118,7 @@ mod linux {
         let mut no_tun = false;
         let mut eth_iface: Option<String> = None;
         let mut ui: Option<String> = None;
+        let mut doctor_mode = false;
         let mut it = std::env::args().skip(1);
         while let Some(a) = it.next() {
             match a.as_str() {
@@ -97,29 +132,59 @@ mod linux {
                 "--no-tun" => no_tun = true,
                 "--eth" => eth_iface = Some(it.next().expect("--eth требует имя интерфейса")),
                 "--ui" => ui = it.next(),
+                "--help" | "-h" => {
+                    help();
+                    return;
+                }
+                "--doctor" => doctor_mode = true,
                 other => {
                     eprintln!("неизвестный аргумент {other}; см. шапку файла");
                     std::process::exit(2);
                 }
             }
         }
-        let seed = hex32(&key_hex.expect("--key-hex обязателен (64 hex-символа)"))
+        if doctor_mode {
+            std::process::exit(doctor(&bind, &tun_name, key_hex.as_deref(), eth_iface.as_deref()));
+        }
+        let seed = hex32(&key_hex.expect("--key-hex обязателен (64 hex-символа) — см. --help"))
             .expect("--key-hex: 64 hex-символа = 32 байта");
         let identity = Identity::from_seed(seed);
         let node = MeshNode::from_identity(identity.clone());
         // носитель: raw-Ethernet (LAN без IP) или UDP поверх обычного IP
-        let mut carrier: Box<dyn nosi_carrier::CarrierPort> = match &eth_iface {
-            Some(iface) => {
+        let carrier: Box<dyn nosi_carrier::CarrierPort> = if let Some(iface) = &eth_iface {
+            #[cfg(target_os = "linux")]
+            {
                 println!("носитель: raw-Ethernet {iface} (EtherType 0x88B5)");
                 Box::new(EthMedium::new(Box::new(
                     nosi_eth::PacketEthCarrier::open_with_src(iface, mac_from_id(node.id))
                         .expect("AF_PACKET: нужен root/CAP_NET_RAW и существующий интерфейс"),
                 )))
             }
-            None => Box::new(UdpCarrier::bind(&bind).expect("bind")),
+            #[cfg(not(target_os = "linux"))]
+            {
+                eprintln!("--eth (raw-Ethernet) доступен только на Linux; здесь — UDP без TUN");
+                let _ = iface;
+                std::process::exit(2);
+            }
+        } else {
+            Box::new(UdpCarrier::bind(&bind).expect("bind"))
         };
-        let tun = if no_tun { None } else {
-            Some(TunDevice::open(&tun_name).expect("TUN: нужен root / CAP_NET_ADMIN"))
+        let tun: Option<TunHandle> = if no_tun || !nosi_tun::supported() {
+            if !no_tun && !nosi_tun::supported() {
+                println!("TUN на этой ОС недоступен — работаю в режиме UDP (как --no-tun)");
+            }
+            None
+        } else {
+            #[cfg(target_os = "linux")]
+            {
+                Some(TunHandle {
+                    t: TunDevice::open(&tun_name).expect("TUN: нужен root / CAP_NET_ADMIN"),
+                })
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                None
+            }
         };
         println!(
             "nosi-tund: id={:016x} tun={} bind={}",
@@ -136,9 +201,9 @@ mod linux {
         // блокирующий read не держит общий мьютекс (иначе main↔TUN дедлок).
         if let Some(t) = &tun {
             let d_tun = daemon.clone();
-            let mut reader = TunWrap { t: t.dup_for_read().expect("dup TUN fd") };
+            let mut reader = t.reader();
             std::thread::spawn(move || loop {
-                match TunPort::read_out(&mut reader) {
+                match reader.read_out() {
                     Some(pkt) => {
                         if let Err(e) = d_tun.lock().unwrap().push_ip(&pkt) {
                             // нет туннеля/сессии/кредитов — пакет теряется (MVP)
@@ -169,8 +234,8 @@ mod linux {
         // Главный цикл: карриер → диспетчер; периодический HELLO, пока нет туннеля.
         // ПИШУЩИЙ хэндл TUN владеется этим циклом; порядок захвата один:
         // сначала TUN-запись, потом daemon — дедлок исключён.
-        let mut writer: Box<dyn TunPort> = match &tun {
-            Some(t) => Box::new(TunWrap { t: t.dup_for_read().expect("dup TUN fd") }),
+        let mut writer: Box<dyn TunPort + Send> = match &tun {
+            Some(t) => t.reader(),
             None => Box::new(NullTun),
         };
         let mut catalog = RealCatalog::new();
@@ -185,6 +250,7 @@ mod linux {
             None => peer.map(PeerAddr::Udp),
         };
         let started = Instant::now();
+        let mut seen_errors: std::collections::HashSet<String> = std::collections::HashSet::new();
         loop {
             let mut d = daemon.lock().unwrap();
             // часы демона: реальное время с запуска (мс)
@@ -234,8 +300,127 @@ mod linux {
                     }
                 }
                 Ok(_) => {}
-                Err(e) => eprintln!("обработка: {e}"),
+                Err(e) => {
+                    // одна и та же ошибка не должна заливать консоль: печатаем первый раз
+                    let msg = format!("{e}");
+                    if seen_errors.insert(msg.clone()) {
+                        eprintln!("обработка: {msg}");
+                        if msg.contains("пир не в каталоге") {
+                            eprintln!(
+                                "  подсказка: при первом контакте нужен --tofu на ОБЕИХ сторонах                                  (или заранее прописанный каталог пиров)"
+                            );
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    /// `--help`: одна страница, без чтения исходников.
+    fn help() {
+        println!(
+"nosi-tund — демон N-OSI (TUN ↔ капсулы ↔ UDP/Ethernet)
+
+  nosi-tund --key-hex <64 hex>                  поднять узел на UDP :40817
+  nosi-tund --key-hex <64 hex> --peer 1.2.3.4:40817 --tofu
+                                                соединиться с пиром
+  nosi-tund --key-hex <64 hex> --eth eth0 --no-tun
+                                                LAN без IP-слоя (EtherType 0x88B5)
+  nosi-tund --key-hex <64 hex> --serve ./site --ui 127.0.0.1:8099
+                                                отдать каталог по N-OSI + панель
+  nosi-tund --key-hex <64 hex> --bridge 127.0.0.1:8080
+                                                браузер → N-OSI-сервер пира
+  nosi-tund --doctor                            проверить окружение
+  nosi-tund --help                              эта страница
+
+Флаги: --bind, --tun, --key-hex, --peer, --tofu, --serve, --bridge, --no-tun,
+       --eth, --ui, --doctor, --help
+Сгенерировать ключ:  openssl rand -hex 32
+Интерфейс:           ip addr add 10.66.0.1/30 dev nosi0 && ip link set nosi0 mtu 1400 up
+"
+        );
+    }
+
+    /// `--doctor`: что не так с окружением — до запуска, а не в панике.
+    /// Возвращает код выхода: 0 — всё готово, 1 — есть блокеры, 2 — предупреждения.
+    fn doctor(bind: &str, tun_name: &str, key: Option<&str>, eth: Option<&str>) -> i32 {
+        let mut blockers = 0;
+        let mut warnings = 0;
+        let ok = |s: &str| println!("  ✓ {s}");
+        let warn = |s: &str, warnings: &mut i32| {
+            println!("  ! {s}");
+            *warnings += 1;
+        };
+        let fail = |s: &str, blockers: &mut i32| {
+            println!("  ✗ {s}");
+            *blockers += 1;
+        };
+
+        println!("nosi-tund --doctor");
+        println!("система:");
+        let rel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "неизвестно".into());
+        println!("  ядро {rel}");
+
+        println!("TUN:");
+        #[cfg(target_os = "linux")]
+        match std::fs::OpenOptions::new().read(true).write(true).open("/dev/net/tun") {
+            Ok(_) => ok("/dev/net/tun открывается"),
+            Err(e) => fail(
+                &format!("/dev/net/tun: {e} — нужен root/CAP_NET_ADMIN (sudo setcap cap_net_admin+ep <бинарь>)"),
+                &mut blockers,
+            ),
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            println!("  — не Linux: TUN нет, узел работает по UDP (сервер/UI/мост доступны)");
+        }
+        if tun_name.len() > 15 {
+            fail(&format!("имя интерфейса {tun_name} длиннее 15 символов"), &mut blockers);
+        } else {
+            ok(&format!("имя интерфейса «{tun_name}» допустимо"));
+        }
+
+        println!("сеть:");
+        match std::net::UdpSocket::bind(bind) {
+            Ok(_) => ok(&format!("UDP {bind} свободен")),
+            Err(e) => warn(&format!("UDP {bind}: {e} — порт занят или адрес недоступен"), &mut warnings),
+        }
+        if let Some(iface) = eth {
+            let path = format!("/sys/class/net/{iface}");
+            if std::path::Path::new(&path).exists() {
+                ok(&format!("интерфейс {iface} существует"));
+            } else {
+                fail(&format!("интерфейса {iface} нет (ip link show)"), &mut blockers);
+            }
+        }
+
+        println!("ключ:");
+        match key {
+            Some(k) => {
+                let good = k.len() == 64 && k.chars().all(|c| c.is_ascii_hexdigit());
+                if good {
+                    ok("ключ: 32 байта hex");
+                } else {
+                    fail("ключ должен быть 64 hex-символа (openssl rand -hex 32)", &mut blockers);
+                }
+            }
+            None => warn("--key-hex не задан: без него узел не поднимется", &mut warnings),
+        }
+
+        println!("готовность:");
+        if blockers == 0 {
+            println!("  можно запускать");
+            if warnings > 0 {
+                println!("  предупреждений: {warnings}");
+                2
+            } else {
+                0
+            }
+        } else {
+            println!("  блокеров: {blockers}, предупреждений: {warnings}");
+            1
         }
     }
 }

@@ -18,6 +18,22 @@ Cryptographic identity · owner‑signed capabilities · credit flow control · 
 
 ---
 
+## Запуск за одну команду
+
+```bash
+# Linux: узел + панель 127.0.0.1:8099 (TUN под root, без root — UDP)
+git clone https://github.com/kostyk348/n-osi && cd n-osi && cargo build --release -p nosi-daemon
+./scripts/nosi-start.sh
+```
+
+```bat
+:: Windows: узел по UDP + панель (TUN не нужен)
+nosi.cmd
+```
+
+Ключ узла создаётся сам, `--doctor` проверит окружение, `--help` покажет флаги.
+Подробнее — [`docs/QUICKSTART.md`](docs/QUICKSTART.md).
+
 > **Идея в одном абзаце.** В TCP/IP безопасность навешивают сверху: адрес верят на слово,
 > поток регулируют догадками, приложение тащит крипту и авторизацию. В N‑OSI всё наоборот —
 > **идентичность и целостность идут снизу вверх**: адрес узла *является* криптоключом,
