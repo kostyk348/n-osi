@@ -18,6 +18,8 @@ Cryptographic identity · owner‑signed capabilities · credit flow control · 
 
 ---
 
+Сайт: [kostyk348.github.io/n-osi](https://kostyk348.github.io/n-osi/)
+
 ## Запуск за одну команду
 
 ```bash
