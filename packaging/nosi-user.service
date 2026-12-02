@@ -1,0 +1,13 @@
+[Unit]
+Description=N-OSI node (user session, UDP only)
+Documentation=https://kostyk348.github.io/n-osi/
+
+[Service]
+Type=simple
+# без root: TUN не поднимается, работают сервер, панель и мост
+ExecStart=%h/.local/bin/nosi-tund --config %h/.config/nosi/nosi.toml --no-tun
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

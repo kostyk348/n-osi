@@ -107,40 +107,148 @@ mod node {
         fn write_in(&mut self, _pkt: &[u8]) {}
     }
 
+    /// Конфиг-файл `nosi.toml`: то же, что флаги, но один раз и по-человечески.
+    #[derive(Debug, Default, serde::Deserialize)]
+    struct FileCfg {
+        bind: Option<String>,
+        tun: Option<String>,
+        key_hex: Option<String>,
+        key_file: Option<String>,
+        peer: Option<String>,
+        tofu: Option<bool>,
+        serve: Option<String>,
+        bridge: Option<String>,
+        no_tun: Option<bool>,
+        eth: Option<String>,
+        ui: Option<String>,
+    }
+
+    fn die(msg: &str) -> ! {
+        eprintln!("{msg}");
+        std::process::exit(2);
+    }
+
+    fn load_cfg(path: &str) -> FileCfg {
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| die(&format!("конфиг {path}: {e}\n  подсказка: создай его через --init")));
+        toml::from_str(&text).unwrap_or_else(|e| die(&format!("конфиг {path}: {e}")))
+    }
+
+    fn init_cfg(path: &str) {
+        if std::path::Path::new(path).exists() {
+            die(&format!("{path} уже существует — не перезаписываю"));
+        }
+        use rand::Rng;
+        let key: String = rand::thread_rng()
+            .gen::<[u8; 32]>()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let text = r#"# Конфиг узла N-OSI. Флаги командной строки важнее файла.
+# порт, на котором слушаем другие узлы
+bind = "0.0.0.0:40817"
+# имя TUN-интерфейса (Linux, root); на Windows поле игнорируется
+tun = "nosi0"
+# идентичность узла: id = f(ключ). НИКОМУ не показывай этот файл.
+key_hex = "KEYHEX"
+# отдавать каталог по N-OSI (/): раскомментируй, если нужно
+# serve = "./site"
+# локальный порт-мост к серверу пира
+# bridge = "127.0.0.1:8080"
+# с кем соединяться при старте
+# peer = "1.2.3.4:40817"
+tofu = true
+# панель состояния
+ui = "127.0.0.1:8099"
+"#
+        .replace("KEYHEX", &key);
+        std::fs::write(path, text).unwrap_or_else(|e| die(&format!("запись {path}: {e}")));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        println!("создан конфиг {path} (права 600) — правь и запускай: nosi-tund --config {path}");
+    }
+
     pub fn run() {
-        let mut bind = "0.0.0.0:40817".to_string();
-        let mut tun_name = "nosi0".to_string();
-        let mut key_hex: Option<String> = None;
-        let mut peer: Option<SocketAddr> = None;
-        let mut tofu = false;
-        let mut serve: Option<std::path::PathBuf> = None;
-        let mut bridge: Option<String> = None;
-        let mut no_tun = false;
-        let mut eth_iface: Option<String> = None;
-        let mut ui: Option<String> = None;
+        let args: Vec<String> = std::env::args().skip(1).collect();
+
+        // предварительно: --config и --init, чтобы флаги перекрывали файл
+        let mut cfg_path: Option<String> = None;
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--config" => cfg_path = args.get(i + 1).cloned(),
+                "--init" => {
+                    let p = match args.get(i + 1) {
+                        Some(v) if !v.starts_with('-') => v.clone(),
+                        _ => "nosi.toml".to_string(),
+                    };
+                    init_cfg(&p);
+                    return;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let cfg = cfg_path.as_deref().map(load_cfg).unwrap_or_default();
+
+        let mut bind = cfg.bind.clone().unwrap_or_else(|| "0.0.0.0:40817".into());
+        let mut tun_name = cfg.tun.clone().unwrap_or_else(|| "nosi0".into());
+        let mut key_hex = cfg.key_hex.clone();
+        if key_hex.is_none() {
+            if let Some(path) = &cfg.key_file {
+                match std::fs::read_to_string(path) {
+                    Ok(t) => key_hex = Some(t.trim().to_string()),
+                    Err(e) => eprintln!("ключ {path}: {e}"),
+                }
+            }
+        }
+        let mut peer: Option<SocketAddr> = cfg.peer.as_deref().and_then(|p| match p.parse() {
+            Ok(a) => Some(a),
+            Err(_) => die(&format!("peer {p}: нужен ip:port")),
+        });
+        let mut tofu = cfg.tofu.unwrap_or(false);
+        let mut serve: Option<std::path::PathBuf> = cfg.serve.clone().map(Into::into);
+        let mut bridge = cfg.bridge.clone();
+        let mut no_tun = cfg.no_tun.unwrap_or(false);
+        let mut eth_iface = cfg.eth.clone();
+        let mut ui = cfg.ui.clone();
         let mut doctor_mode = false;
-        let mut it = std::env::args().skip(1);
+
+        let mut it = args.into_iter();
         while let Some(a) = it.next() {
             match a.as_str() {
-                "--bind" => bind = it.next().expect("--bind требует адрес"),
-                "--tun" => tun_name = it.next().expect("--tun требует имя"),
+                "--config" | "--init" => {
+                    it.next();
+                }
+                "--bind" => bind = it.next().unwrap_or_else(|| die("--bind требует адрес")),
+                "--tun" => tun_name = it.next().unwrap_or_else(|| die("--tun требует имя")),
                 "--key-hex" => key_hex = it.next(),
-                "--peer" => peer = Some(it.next().expect("--peer требует адрес").parse().expect("--peer ip:port")),
+                "--key-file" => {
+                    let path = it.next().unwrap_or_else(|| die("--key-file требует путь"));
+                    match std::fs::read_to_string(&path) {
+                        Ok(t) => key_hex = Some(t.trim().to_string()),
+                        Err(e) => die(&format!("ключ {path}: {e}")),
+                    }
+                }
+                "--peer" => {
+                    let v = it.next().unwrap_or_else(|| die("--peer требует адрес"));
+                    peer = Some(v.parse().unwrap_or_else(|_| die(&format!("peer {v}: нужен ip:port"))));
+                }
                 "--tofu" => tofu = true,
-                "--serve" => serve = Some(it.next().expect("--serve требует каталог").into()),
+                "--serve" => serve = Some(it.next().unwrap_or_else(|| die("--serve требует каталог")).into()),
                 "--bridge" => bridge = it.next(),
                 "--no-tun" => no_tun = true,
-                "--eth" => eth_iface = Some(it.next().expect("--eth требует имя интерфейса")),
+                "--eth" => eth_iface = Some(it.next().unwrap_or_else(|| die("--eth требует имя интерфейса"))),
                 "--ui" => ui = it.next(),
                 "--help" | "-h" => {
                     help();
                     return;
                 }
                 "--doctor" => doctor_mode = true,
-                other => {
-                    eprintln!("неизвестный аргумент {other}; см. шапку файла");
-                    std::process::exit(2);
-                }
+                other => die(&format!("неизвестный аргумент {other}; см. --help")),
             }
         }
         if doctor_mode {
@@ -341,11 +449,13 @@ mod node {
                                                 отдать каталог по N-OSI + панель
   nosi-tund --key-hex <64 hex> --bridge 127.0.0.1:8080
                                                 браузер → N-OSI-сервер пира
+  nosi-tund --init [nosi.toml]                  создать конфиг со свежим ключом
+  nosi-tund --config nosi.toml                  запустить из конфига (флаги перекрывают)
   nosi-tund --doctor                            проверить окружение
   nosi-tund --help                              эта страница
 
-Флаги: --bind, --tun, --key-hex, --peer, --tofu, --serve, --bridge, --no-tun,
-       --eth, --ui, --doctor, --help
+Флаги: --config, --init, --bind, --tun, --key-hex, --key-file, --peer, --tofu,
+       --serve, --bridge, --no-tun, --eth, --ui, --doctor, --help
 Сгенерировать ключ:  openssl rand -hex 32
 Интерфейс:           ip addr add 10.66.0.1/30 dev nosi0 && ip link set nosi0 mtu 1400 up
 "

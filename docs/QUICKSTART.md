@@ -26,6 +26,30 @@ sudo ./scripts/nosi-start.sh       # то же + TUN-интерфейс nosi0
 
 Ключ узла — `~/.config/nosi/key` (chmod 600), создаётся один раз.
 
+## Конфиг и служба
+
+Вместо длинной строки флагов — один файл:
+
+```bash
+nosi-tund --init            # создаст nosi.toml со свежим ключом (права 600)
+nosi-tund --config nosi.toml
+nosi-tund --doctor --config nosi.toml
+```
+
+Флаги важнее файла: `--config nosi.toml --bind 127.0.0.1:40900` перекроет `bind` из файла.
+Лаунчеры (`nosi.cmd`, `scripts/nosi-start.sh`) автоматически берут `./nosi.toml`,
+если он рядом.
+
+Поставить как обычную программу (бинарь в PATH + systemd-юнит):
+
+```bash
+./scripts/install.sh          # ~/.local/bin + пользовательская служба, без root
+sudo ./scripts/install.sh     # /usr/local/bin + системная служба, TUN через CAP_NET_ADMIN
+```
+
+Юниты лежат в `packaging/`: `nosi.service` (системный, с TUN) и `nosi-user.service`
+(пользовательский, UDP). Конфиг у системной службы — `/etc/nosi/nosi.toml`.
+
 ## Две машины
 
 ```bash

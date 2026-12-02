@@ -1,0 +1,24 @@
+[Unit]
+Description=N-OSI node (five-level network stack)
+Documentation=https://kostyk348.github.io/n-osi/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# конфиг создаётся командой: nosi-tund --init /etc/nosi/nosi.toml
+ExecStart=/usr/local/bin/nosi-tund --config /etc/nosi/nosi.toml
+Restart=on-failure
+RestartSec=3
+# TUN требует этих прав; клиенты и сам узел при этом не root
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/nosi
+StateDirectory=nosi
+
+[Install]
+WantedBy=multi-user.target

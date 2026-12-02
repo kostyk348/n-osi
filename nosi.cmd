@@ -14,6 +14,17 @@ if not exist "%EXE%" (
 )
 
 rem свой ключ для второго узла на той же машине: set NOSI_KEY_FILE=nosi-b.key
+rem Конфиг важнее ключа: если рядом лежит nosi.toml — работаем из него.
+if /i "%~1"=="--init" (
+  "%EXE%" --init nosi.toml
+  exit /b
+)
+if exist "%ROOT%nosi.toml" (
+  echo [*] конфиг nosi.toml (флаги перекрывают файл)
+  "%EXE%" --config "%ROOT%nosi.toml" %*
+  exit /b
+)
+
 set "KEYFILE=%ROOT%nosi.key"
 if defined NOSI_KEY_FILE set "KEYFILE=%NOSI_KEY_FILE%"
 if not exist "%KEYFILE%" (

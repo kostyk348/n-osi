@@ -22,6 +22,21 @@ if [ ! -x "$EXE" ]; then
   EXE="${ROOT}/target/release/nosi-tund"
 fi
 
+# Конфиг-файл: ./nosi.toml, $NOSI_CONFIG или ~/.config/nosi/nosi.toml
+CONF="${NOSI_CONFIG:-$ROOT/nosi.toml}"
+[ -f "$CONF" ] || CONF="${XDG_CONFIG_HOME:-$HOME/.config}/nosi/nosi.toml"
+if [ -f "$CONF" ] && [ "$#" -eq 0 ]; then
+  if [ "$(id -u)" -ne 0 ]; then
+    echo "узел из $CONF (без root: --no-tun)" >&2
+    exec "$EXE" --config "$CONF" --no-tun
+  fi
+  echo "узел из $CONF (root: TUN)" >&2
+  trap 'ip link set nosi0 down 2>/dev/null || true' EXIT
+  ip addr add 10.66.0.1/30 dev nosi0 2>/dev/null || true
+  ip link set nosi0 mtu 1400 up 2>/dev/null || true
+  exec "$EXE" --config "$CONF"
+fi
+
 CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/nosi"
 mkdir -p "$CONF_DIR"
 KEYFILE="${NOSI_KEY_FILE:-$CONF_DIR/key}"

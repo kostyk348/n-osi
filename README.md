@@ -33,7 +33,8 @@ git clone https://github.com/kostyk348/n-osi && cd n-osi && cargo build --releas
 nosi.cmd
 ```
 
-Ключ узла создаётся сам, `--doctor` проверит окружение, `--help` покажет флаги.
+Ключ узла создаётся сам, `--config nosi.toml` берёт настройки из файла, `--doctor` проверит
+окружение, `--help` покажет флаги. `./scripts/install.sh` ставит бинарь в PATH и systemd-юнит.
 Подробнее — [`docs/QUICKSTART.md`](docs/QUICKSTART.md).
 
 > **Идея в одном абзаце.** В TCP/IP безопасность навешивают сверху: адрес верят на слово,
