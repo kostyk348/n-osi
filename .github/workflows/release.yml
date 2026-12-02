@@ -42,16 +42,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: build (windows demo)
-        run: cargo build --release -p nosi-daemon --example bridge-demo
+      - name: build (windows: node + bridge demo)
+        run: |
+          cargo build --release -p nosi-daemon
+          cargo build --release -p nosi-daemon --example bridge-demo
       - name: package and upload
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p dist
+          cp target/release/nosi-tund.exe dist/nosi-tund.exe
           cp target/release/examples/bridge-demo.exe dist/bridge-demo.exe
+          cp nosi.cmd dist/nosi.cmd
+          cp docs/QUICKSTART.md dist/QUICKSTART.md
           cd dist
-          sha256sum bridge-demo.exe >> SHA256SUMS-win.txt
-          7z a "nosi-${GITHUB_REF_NAME}-win64.zip" bridge-demo.exe SHA256SUMS-win.txt
-          gh release upload "$GITHUB_REF_NAME" "nosi-${GITHUB_REF_NAME}-win64.zip" SHA256SUMS-win.txt --clobber
+          sha256sum nosi-tund.exe bridge-demo.exe > SHA256SUMS.txt
+          7z a "nosi-${GITHUB_REF_NAME}-win64.zip" nosi-tund.exe bridge-demo.exe nosi.cmd QUICKSTART.md SHA256SUMS.txt
+          gh release upload "${GITHUB_REF_NAME}" "nosi-${GITHUB_REF_NAME}-win64.zip" SHA256SUMS.txt --clobber
