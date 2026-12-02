@@ -24,7 +24,6 @@ jobs:
           grep -q key_hex nosi-test.toml
           ./target/debug/nosi-tund --doctor --config nosi-test.toml || true
           ./target/debug/nosi-tund --doctor --config nosi-test.toml 2>&1 | grep -q 'ключ: 32 байта hex'
- --workspace
 
   tun-root:
     runs-on: ubuntu-latest
