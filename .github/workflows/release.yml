@@ -43,7 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: build (windows: node + bridge demo)
+      - name: build (windows, node + bridge demo)
         run: |
           cargo build --release -p nosi-daemon
           cargo build --release -p nosi-daemon --example bridge-demo
