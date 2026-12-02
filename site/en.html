@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>N-OSI — a five-level stack instead of TCP/IP</title>
+<meta name="description" content="A node address is a cryptographic key, an action without a signed right does not pass, and a receiver cannot be overrun by construction. Rust, AGPL-3.0, Linux and Windows.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div class="topbar">
+  <div class="wrap">
+    <a class="brand" href="#">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#2fbfd0" stroke-width="1.6">
+        <path d="M12 2 22 7 12 12 2 7z"/><path d="M2 12l10 5 10-5"/><path d="M2 17l10 5 10-5"/>
+      </svg>
+      N‑OSI
+    </a>
+    <nav>
+      <a href="#what">What</a>
+      <a href="#layers">Layers</a>
+      <a href="#start">Quick start</a>
+      <a href="#proof">Proven</a>
+      <a href="#news">NeWS</a>
+      <a href="https://github.com/kostyk348/n-osi">GitHub</a>
+    </nav>
+    <a class="lang" href="index.html">RU</a>
+  </div>
+</div>
+
+<header class="hero">
+  <div class="wrap">
+    <div>
+      <div class="eyebrow"><b>01</b> — transport and addressing</div>
+      <h1>N‑OSI</h1>
+      <p class="lead">A five-level stack where <em>a node address is a cryptographic key</em>, an
+        action without a signed right does not pass, and flow is governed by credits rather than
+        guesses. <a href="https://kostyk348.github.io/nosi-news/" style="color:var(--accent2)">NeWS</a>,
+        a network desktop, runs on top of it.</p>
+      <div class="cta">
+        <a class="btn" href="https://github.com/kostyk348/n-osi">Sources</a>
+        <a class="btn ghost" href="#start">Run it in a minute</a>
+      </div>
+    </div>
+    <div class="shot">
+      <div class="bar"><i></i><i></i><i></i><span>N-OSI · NODE PANEL · TUNNEL UP</span></div>
+      <img src="img/panel-peers.png" alt="N-OSI node panel: tunnel, peers, credits">
+    </div>
+  </div>
+</header>
+
+<section id="what">
+  <div class="wrap">
+    <div class="shead">
+      <span class="num">02</span>
+      <div>
+        <h2>How it differs from TCP/IP</h2>
+        <p class="sub">In TCP/IP security is bolted on top. Here it grows from the bottom up.</p>
+      </div>
+    </div>
+    <div class="cards">
+      <div class="card">
+        <span class="k">identity</span>
+        <h3>Address = key</h3>
+        <ul>
+          <li><code>id = f(key)</code>, signed handshake</li>
+          <li>no domain names or SNI in the protocol</li>
+          <li>an unknown node stays silent by design</li>
+        </ul>
+      </div>
+      <div class="card">
+        <span class="k">capability</span>
+        <h3>A right, not a password</h3>
+        <ul>
+          <li>a signed <code>Capability</code> per action</li>
+          <li>deny by default (fail-closed)</li>
+          <li>rights are revoked without code changes</li>
+        </ul>
+      </div>
+      <div class="card">
+        <span class="k">flow</span>
+        <h3>Credits, not guesses</h3>
+        <ul>
+          <li>sending beyond your credit is impossible</li>
+          <li>adaptive retransmission timeout</li>
+          <li>capsule sizes are levelled into buckets</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="layers">
+  <div class="wrap">
+    <div class="shead">
+      <span class="num">03</span>
+      <div>
+        <h2>Five layers</h2>
+        <p class="sub">Each level is a crate with tests. Boundaries follow the OSI model literally.</p>
+      </div>
+    </div>
+    <div class="layers">
+      <div class="row"><span class="l">L1</span><span class="n">frame and medium</span><span class="d">UDP · raw-Ethernet (EtherType 0x88B5) · a pluggable <code>Medium</code> port</span></div>
+      <div class="row"><span class="l">L2</span><span class="n">handshake and credits</span><span class="d">keyed session, credit window, retransmissions, relay and gossip</span></div>
+      <div class="row"><span class="l">L3</span><span class="n">capsules and rights</span><span class="d">125-byte header, <code>Capability</code>, key-based addressing</span></div>
+      <div class="row"><span class="l">L4</span><span class="n">deterministic compute</span><span class="d">identical results on every node, untrusted sandbox</span></div>
+      <div class="row"><span class="l">L5</span><span class="n">scene and events</span><span class="d">SoA graph, deltas, <code>state_hash</code> — what NeWS is built on</span></div>
+    </div>
+    <div class="stats">
+      <div class="stat"><b>73</b><span>tests across 9 crates</span></div>
+      <div class="stat"><b>7</b><span>CI jobs, netns included</span></div>
+      <div class="stat"><b>22 B</b><span>scene delta</span></div>
+      <div class="stat"><b>HTTP 200</b><span>page between two nodes</span></div>
+    </div>
+  </div>
+</section>
+
+<section id="start">
+  <div class="wrap">
+    <div class="shead">
+      <span class="num">04</span>
+      <div>
+        <h2>Quick start</h2>
+        <p class="sub">The key generates itself, the panel opens on localhost, TUN needs root only on Linux.</p>
+      </div>
+    </div>
+    <div class="code">
+      <pre><span class="c"># Linux: node + panel on 127.0.0.1:8099</span>
+git clone https://github.com/kostyk348/n-osi && cd n-osi
+cargo build --release -p nosi-daemon
+./scripts/nosi-start.sh
+
+<span class="c"># Windows: same, no TUN needed</span>
+nosi.cmd
+
+<span class="c"># environment check and help</span>
+nosi.cmd --doctor
+nosi-tund --help
+
+<span class="c"># two machines: A serves a directory, B fetches it</span>
+./scripts/nosi-start.sh --serve ./site --tofu
+./scripts/nosi-start.sh --peer A_IP:40817 --bridge 127.0.0.1:8080
+curl http://127.0.0.1:8080/</pre>
+      <div class="side">
+        <h3>Carriers</h3>
+        <p><b>UDP</b> — ordinary IP, NAT, internet.</p>
+        <p><b>raw-Ethernet</b> — a LAN with no IP layer at all, EtherType <code>0x88B5</code>.</p>
+        <p><b>TUN</b> — Linux, root; apps see an interface named <code>nosi0</code>.</p>
+        <p>On Windows the node runs over UDP — server, panel and bridge all work.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="proof">
+  <div class="wrap">
+    <div class="shead">
+      <span class="num">05</span>
+      <div>
+        <h2>What is proven</h2>
+        <p class="sub">Every item is a CI test or a run on a real machine, not an intention.</p>
+      </div>
+    </div>
+    <div class="shots">
+      <figure><img src="img/panel-peers.png" alt="Panel with a peer"><figcaption><b>Tunnel</b><span>panel: peer, credits, RTT</span></figcaption></figure>
+      <figure><img src="img/served-page.png" alt="Page over N-OSI"><figcaption><b>HTTP over N-OSI</b><span>page delivered through the bridge</span></figcaption></figure>
+      <figure><img src="img/screenshot-overlay-site.png" alt="Overlay"><figcaption><b>Overlay</b><span>site reachable through a relay</span></figcaption></figure>
+      <figure><img src="img/panel-peers.png" alt="Dock"><figcaption><b>Two nodes</b><span>distinct keys, matching state_hash</span></figcaption></figure>
+    </div>
+  </div>
+</section>
+
+<section id="news">
+  <div class="wrap">
+    <div class="shead">
+      <span class="num">06</span>
+      <div>
+        <h2>Built on top: NeWS</h2>
+        <p class="sub">A compositor and desktop where a window is a scene node and a monitor is a camera into a shared world.</p>
+      </div>
+    </div>
+    <div class="code">
+      <pre>NeWS  →  nosi-news        desktop server: WM, shell from config, X11/Wayland inside
+N-OSI  →  nosi-tund       node: capsules, rights, credits, scene
+<span class="c">the scene travels in the same capsules as data: a window delta is 22 bytes</span></pre>
+      <div class="side">
+        <h3>NeWS site</h3>
+        <p><a href="https://kostyk348.github.io/nosi-news/" style="color:var(--accent2)">kostyk348.github.io/nosi-news</a></p>
+        <p>Docs: <code>docs/ARCHITECTURE.md</code>, <code>docs/QUICKSTART.md</code>.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <div class="cols">
+      <div>
+        <h4>N‑OSI</h4>
+        <p class="note">A five-level stack instead of TCP/IP. AGPL-3.0-or-later.
+          Fonts SIL OFL.</p>
+      </div>
+      <div>
+        <h4>Code</h4>
+        <a href="https://github.com/kostyk348/n-osi">n-osi</a>
+        <a href="https://github.com/kostyk348/n-osi/blob/master/docs/ARCHITECTURE.md">ARCHITECTURE.md</a>
+        <a href="https://github.com/kostyk348/n-osi/blob/master/docs/QUICKSTART.md">QUICKSTART.md</a>
+        <a href="https://github.com/kostyk348/n-osi/releases">Releases</a>
+      </div>
+      <div>
+        <h4>More</h4>
+        <a href="https://kostyk348.github.io/nosi-news/">NeWS</a>
+        <a href="index.html">Русская версия</a>
+        <a href="https://github.com/kostyk348/n-osi/actions">CI</a>
+      </div>
+    </div>
+    <div class="rule"></div>
+    <p class="note">TUN on Linux needs root or <code>CAP_NET_ADMIN</code> · on Windows the node runs over UDP ·
+      raw-Ethernet is Linux-only</p>
+  </div>
+</footer>
+</body>
+</html>

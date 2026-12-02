@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>N-OSI — пятиуровневый стек вместо TCP/IP</title>
+<meta name="description" content="Адрес узла — криптоключ, действие без подписанного права не проходит, приёмник нельзя переполнить по конструкции. Rust, AGPL-3.0, Linux и Windows.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div class="topbar">
+  <div class="wrap">
+    <a class="brand" href="#">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#2fbfd0" stroke-width="1.6">
+        <path d="M12 2 22 7 12 12 2 7z"/><path d="M2 12l10 5 10-5"/><path d="M2 17l10 5 10-5"/>
+      </svg>
+      N‑OSI
+    </a>
+    <nav>
+      <a href="#what">Что это</a>
+      <a href="#layers">Уровни</a>
+      <a href="#start">Запуск</a>
+      <a href="#proof">Проверено</a>
+      <a href="#news">NeWS</a>
+      <a href="https://github.com/kostyk348/n-osi">GitHub</a>
+    </nav>
+    <a class="lang" href="en.html">EN</a>
+  </div>
+</div>
+
+<header class="hero">
+  <div class="wrap">
+    <div>
+      <div class="eyebrow"><b>01</b> — транспорт и адресация</div>
+      <h1>N‑OSI</h1>
+      <p class="lead">Пятиуровневый стек, где <em>адрес узла — это криптоключ</em>, действие без
+        подписанного права физически не проходит, а потоком управляют кредиты, а не догадки.
+        Поверх него работает <a href="https://kostyk348.github.io/nosi-news/" style="color:var(--accent2)">NeWS</a> — сетевой десктоп.</p>
+      <div class="cta">
+        <a class="btn" href="https://github.com/kostyk348/n-osi">Исходники</a>
+        <a class="btn ghost" href="#start">Запустить за минуту</a>
+      </div>
+    </div>
+    <div class="shot">
+      <div class="bar"><i></i><i></i><i></i><span>N-OSI · ПАНЕЛЬ УЗЛА · ТУННЕЛЬ АКТИВЕН</span></div>
+      <img src="img/panel-peers.png" alt="Панель узла N-OSI: туннель, пиры, кредиты">
+    </div>
+  </div>
+</header>
+
+<section id="what">
+  <div class="wrap">
+    <div class="shead">
+      <span class="num">02</span>
+      <div>
+        <h2>Чем отличается от TCP/IP</h2>
+        <p class="sub">В TCP/IP безопасность навешивают сверху. Здесь она идёт снизу вверх.</p>
+      </div>
+    </div>
+    <div class="cards">
+      <div class="card">
+        <span class="k">identity</span>
+        <h3>Адрес = ключ</h3>
+        <ul>
+          <li><code>id = f(ключ)</code>, handshake подписан</li>
+          <li>доменных имён и SNI в протоколе нет</li>
+          <li>незнакомый узел молчит по конструкции</li>
+        </ul>
+      </div>
+      <div class="card">
+        <span class="k">capability</span>
+        <h3>Право вместо пароля</h3>
+        <ul>
+          <li>подписанная <code>Capability</code> на действие</li>
+          <li>отказ по умолчанию (fail-closed)</li>
+          <li>право отзывается, не переписывая код</li>
+        </ul>
+      </div>
+      <div class="card">
+        <span class="k">flow</span>
+        <h3>Кредиты, не догадки</h3>
+        <ul>
+          <li>отправить сверх выданного нельзя</li>
+          <li>адаптивный таймаут ретрансмита</li>
+          <li>выравнивание размеров капсул</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="layers">
+  <div class="wrap">
+    <div class="shead">
+      <span class="num">03</span>
+      <div>
+        <h2>Пять уровней</h2>
+        <p class="sub">Каждый уровень — крейт с тестами. Границы совпадают с моделью OSI буквально.</p>
+      </div>
+    </div>
+    <div class="layers">
+      <div class="row"><span class="l">L1</span><span class="n">кадр и носитель</span><span class="d">UDP · raw-Ethernet (EtherType 0x88B5) · порт <code>Medium</code></span></div>
+      <div class="row"><span class="l">L2</span><span class="n">хэндшейк и кредиты</span><span class="d">сессия на ключах, окно кредитов, ретрансмиссии, relay и gossip</span></div>
+      <div class="row"><span class="l">L3</span><span class="n">капсулы и права</span><span class="d">заголовок 125 Б, <code>Capability</code>, адресация ключом</span></div>
+      <div class="row"><span class="l">L4</span><span class="n">детерминированный compute</span><span class="d">одинаковый результат на всех узлах, недоверенная песочница</span></div>
+      <div class="row"><span class="l">L5</span><span class="n">сцена и события</span><span class="d">SoA-граф, дельты, <code>state_hash</code> — на этом стоит NeWS</span></div>
+    </div>
+    <div class="stats">
+      <div class="stat"><b>73</b><span>теста в 9 крейтах</span></div>
+      <div class="stat"><b>7</b><span>задач CI, включая netns</span></div>
+      <div class="stat"><b>22 Б</b><span>дельта сцены</span></div>
+      <div class="stat"><b>HTTP 200</b><span>страница между двумя узлами</span></div>
+    </div>
+  </div>
+</section>
+
+<section id="start">
+  <div class="wrap">
+    <div class="shead">
+      <span class="num">04</span>
+      <div>
+        <h2>Запуск</h2>
+        <p class="sub">Ключ создаётся сам, панель открывается на localhost, TUN — только под root.</p>
+      </div>
+    </div>
+    <div class="code">
+      <pre><span class="c"># Linux: узел + панель 127.0.0.1:8099</span>
+git clone https://github.com/kostyk348/n-osi && cd n-osi
+cargo build --release -p nosi-daemon
+./scripts/nosi-start.sh
+
+<span class="c"># Windows: то же самое, TUN не нужен</span>
+nosi.cmd
+
+<span class="c"># проверка окружения и справка</span>
+nosi.cmd --doctor
+nosi-tund --help
+
+<span class="c"># две машины: A отдаёт каталог, B забирает</span>
+./scripts/nosi-start.sh --serve ./site --tofu
+./scripts/nosi-start.sh --peer A_IP:40817 --bridge 127.0.0.1:8080
+curl http://127.0.0.1:8080/</pre>
+      <div class="side">
+        <h3>Носители</h3>
+        <p><b>UDP</b> — обычный IP, NAT, интернет.</p>
+        <p><b>raw-Ethernet</b> — LAN без IP-слоя вообще, EtherType <code>0x88B5</code>.</p>
+        <p><b>TUN</b> — Linux, root; обычные приложения видят интерфейс <code>nosi0</code>.</p>
+        <p>Windows: узел работает по UDP — сервер, панель и мост доступны.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="proof">
+  <div class="wrap">
+    <div class="shead">
+      <span class="num">05</span>
+      <div>
+        <h2>Что проверено</h2>
+        <p class="sub">Каждый пункт — тест в CI или прогон на живой машине, а не намерение.</p>
+      </div>
+    </div>
+    <div class="shots">
+      <figure><img src="img/panel-peers.png" alt="Панель с пиром"><figcaption><b>Туннель</b><span>панель: пир, кредиты, RTT</span></figcaption></figure>
+      <figure><img src="img/served-page.png" alt="Страница по N-OSI"><figcaption><b>HTTP по N-OSI</b><span>страница пришла через мост</span></figcaption></figure>
+      <figure><img src="img/screenshot-overlay-site.png" alt="Overlay"><figcaption><b>Overlay</b><span>сайт доступен через relay</span></figcaption></figure>
+      <figure><img src="img/panel-peers.png" alt="Док"><figcaption><b>Два узла</b><span>разные ключи, state_hash совпадает</span></figcaption></figure>
+    </div>
+  </div>
+</section>
+
+<section id="news">
+  <div class="wrap">
+    <div class="shead">
+      <span class="num">06</span>
+      <div>
+        <h2>Что стоит сверху: NeWS</h2>
+        <p class="sub">Композитор и десктоп, где окно — узел сцены, а монитор — камера в общий мир.</p>
+      </div>
+    </div>
+    <div class="code">
+      <pre>NeWS  →  nosi-news        десктоп-сервер: WM, шелл из конфига, X11/Wayland внутри
+N-OSI  →  nosi-tund       узел: капсулы, права, кредиты, сцена
+<span class="c">сцена ходит теми же капсулами, что и данные: дельта окна — 22 байта</span></pre>
+      <div class="side">
+        <h3>Сайт NeWS</h3>
+        <p><a href="https://kostyk348.github.io/nosi-news/" style="color:var(--accent2)">kostyk348.github.io/nosi-news</a></p>
+        <p>Документация: <code>docs/ARCHITECTURE.md</code>, <code>docs/QUICKSTART.md</code>.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <div class="cols">
+      <div>
+        <h4>N‑OSI</h4>
+        <p class="note">Пятиуровневый стек вместо TCP/IP. AGPL-3.0-or-later.
+          Шрифты SIL OFL.</p>
+      </div>
+      <div>
+        <h4>Код</h4>
+        <a href="https://github.com/kostyk348/n-osi">n-osi</a>
+        <a href="https://github.com/kostyk348/n-osi/blob/master/docs/ARCHITECTURE.md">ARCHITECTURE.md</a>
+        <a href="https://github.com/kostyk348/n-osi/blob/master/docs/QUICKSTART.md">QUICKSTART.md</a>
+        <a href="https://github.com/kostyk348/n-osi/releases">Релизы</a>
+      </div>
+      <div>
+        <h4>Ещё</h4>
+        <a href="https://kostyk348.github.io/nosi-news/">NeWS</a>
+        <a href="en.html">English version</a>
+        <a href="https://github.com/kostyk348/n-osi/actions">CI</a>
+      </div>
+    </div>
+    <div class="rule"></div>
+    <p class="note">TUN на Linux требует root или <code>CAP_NET_ADMIN</code> · на Windows узел работает по UDP ·
+      raw-Ethernet только Linux</p>
+  </div>
+</footer>
+</body>
+</html>
