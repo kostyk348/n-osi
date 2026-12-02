@@ -146,3 +146,45 @@ jobs:
           grep -qi doctype page.html || {
             echo ---a.log; cat a.log; echo ---b.log; cat b.log; exit 1; }
           echo page-delivered-over-nosi-bytes: $(wc -c < page.html)
+
+  win-e2e:
+    # «Скачал и запустил» на Windows: узел стартует, панель отвечает, конфиг парсится.
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: build
+        run: cargo build --release -p nosi-daemon
+      - name: node runs on Windows over UDP
+        shell: pwsh
+        run: |
+          $key = -join ((1..32) | ForEach-Object { '{0:x2}' -f (Get-Random -Max 256) })
+          $proc = Start-Process -FilePath .	argetelease
+osi-tund.exe -PassThru -ArgumentList @(
+            '--no-tun','--bind','127.0.0.1:40851','--key-hex',$key,
+            '--ui','127.0.0.1:8191','--serve','site-demo')
+          $status = $null
+          for ($i = 0; $i -lt 30; $i++) {
+            try { $status = Invoke-RestMethod -Uri 'http://127.0.0.1:8191/status.json' -TimeoutSec 2; break }
+            catch { Start-Sleep -Seconds 1 }
+          }
+          if ($null -eq $status) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            throw 'panel did not answer on Windows'
+          }
+          $status | ConvertTo-Json -Compress
+          if ($status.node.Length -ne 16) { throw 'bad node id' }
+          $panel = Invoke-WebRequest -Uri 'http://127.0.0.1:8191/' -TimeoutSec 5
+          if ($panel.StatusCode -ne 200) { throw 'panel html failed' }
+          Stop-Process -Id $proc.Id -Force
+          Write-Host 'windows node ok'
+      - name: config file works on Windows
+        shell: pwsh
+        run: |
+          .	argetelease
+osi-tund.exe --init nosi-test.toml
+          if (-not (Select-String -Path nosi-test.toml -Pattern 'key_hex' -Quiet)) { throw 'config has no key' }
+          .	argetelease
+osi-tund.exe --doctor --config nosi-test.toml
+          if ($LASTEXITCODE -ne 0) { throw "doctor failed: $LASTEXITCODE" }
