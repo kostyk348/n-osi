@@ -167,7 +167,16 @@ mod node {
                 std::process::exit(2);
             }
         } else {
-            Box::new(UdpCarrier::bind(&bind).expect("bind"))
+            match UdpCarrier::bind(&bind) {
+                Ok(c) => Box::new(c),
+                Err(e) => {
+                    eprintln!(
+                        "не удалось занять {bind}: {e}
+  подсказка: порт занят? запусти --doctor или укажи другой порт: --bind 127.0.0.1:40818"
+                    );
+                    std::process::exit(2);
+                }
+            }
         };
         let tun: Option<TunHandle> = if no_tun || !nosi_tun::supported() {
             if !no_tun && !nosi_tun::supported() {
@@ -217,7 +226,9 @@ mod node {
 
         // Панель состояния (GUI): живой дашборд на localhost
         if let Some(addr) = ui {
-            nosi_daemon::spawn_ui(daemon.clone(), &addr).expect("ui bind");
+            if let Err(e) = nosi_daemon::spawn_ui(daemon.clone(), &addr) {
+                eprintln!("панель на {addr} не поднялась: {e} — узел продолжает работу");
+            }
         }
 
         // Сервер HTTP (--serve): запросы из туннеля → файлы каталога → ответ
