@@ -237,5 +237,5 @@ jobs:
           sleep 2
           start_b
           wait_tunnel || { echo tunnel-timeout-2; cat a.log b.log; exit 1; }
-          python3 scripts/scene_probe.py expect 127.0.0.1:7201 127.0.0.1:7202
-          echo "view rights: denied, then allowed — as designed"
+          python3 scripts/scene_probe.py both 127.0.0.1:7201 127.0.0.1:7202
+          echo "view rights: denied, then allowed; input goes backwards — as designed"

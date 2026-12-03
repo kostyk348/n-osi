@@ -31,6 +31,46 @@ for _ in range(12):
         pass
     time.sleep(0.25)
 
+if mode == "both":
+    # один и тот же host-сокет: сначала сцена туда, потом ввод обратно
+    import struct
+    if not got:
+        print("FAIL: scene payload did not arrive")
+        sys.exit(1)
+    ev = b"" + struct.pack(">ii", 640, 480)
+    host.settimeout(0.5)
+    for _ in range(24):
+        view.sendto(ev, (view_ip, int(view_port)))
+        try:
+            data, _addr = host.recvfrom(65535)
+            if data == ev:
+                print("OK: scene forward and input backward over capsules")
+                sys.exit(0)
+        except socket.timeout:
+            pass
+        time.sleep(0.25)
+    print("FAIL: input did not reach the host side")
+    sys.exit(1)
+
+if mode == "input":
+    # обратное направление: ввод зрителя должен дойти до «хоста» ровно теми же байтами
+    import struct
+    ev = b"" + struct.pack(">ii", 400, 300)
+    view.sendto(ev, (view_ip, int(view_port)))
+    host.settimeout(0.5)
+    for _ in range(24):
+        try:
+            data, _addr = host.recvfrom(65535)
+            if data == ev:
+                print("OK: input delivered to host side")
+                sys.exit(0)
+        except socket.timeout:
+            pass
+        view.sendto(ev, (view_ip, int(view_port)))
+        time.sleep(0.25)
+    print("FAIL: input did not reach the host side")
+    sys.exit(1)
+
 if mode == "expect" and got:
     print("OK: payload delivered through capsules")
     sys.exit(0)
