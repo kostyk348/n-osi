@@ -351,6 +351,26 @@ impl Daemon {
         self.tunnels.keys().copied().collect()
     }
 
+    /// Кому мост сцены имеет право отдавать сцену.
+    ///
+    /// Пустой список прав — «всем туннелям» (режим доверенной сети). Непустой —
+    /// fail-closed: сцену получают только перечисленные узлы, остальные молча
+    /// отбрасываются, даже если туннель поднят.
+    pub fn scene_viewers(all_peers: &[NodeId], allow_hex: &[String]) -> Vec<NodeId> {
+        if allow_hex.is_empty() {
+            return all_peers.to_vec();
+        }
+        let allowed: Vec<u64> = allow_hex
+            .iter()
+            .filter_map(|h| u64::from_str_radix(h.trim(), 16).ok())
+            .collect();
+        all_peers
+            .iter()
+            .copied()
+            .filter(|p| allowed.contains(&u64::from_be_bytes(*p)))
+            .collect()
+    }
+
     /// Баланс кредитов «я → пир».
     pub fn credits_balance_to(&self, peer: NodeId) -> u64 {
         self.credits.balance(self.node.id, peer)
@@ -2145,6 +2165,21 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn scene_viewers_follow_allow_list() {
+        let a: NodeId = [1, 2, 3, 4, 5, 6, 7, 8];
+        let b: NodeId = [0xb1, 0x47, 0x05, 0x88, 0x8f, 0x4a, 0x68, 0x39];
+        let peers = vec![a, b];
+        assert_eq!(Daemon::scene_viewers(&peers, &[]).len(), 2, "пусто — всем");
+        assert_eq!(
+            Daemon::scene_viewers(&peers, &["b14705888f4a6839".to_string()]),
+            vec![b],
+            "точный hex — только этому"
+        );
+        assert!(Daemon::scene_viewers(&peers, &["0000000000000000".to_string()]).is_empty());
+        assert!(Daemon::scene_viewers(&peers, &["не-hex".to_string()]).is_empty());
+    }
+
     fn no_tunnel_no_send() {
         let mut da = Daemon::new(
             MeshNode::from_identity(Identity::generate()),

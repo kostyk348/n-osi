@@ -188,51 +188,54 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "doctor failed: $LASTEXITCODE" }
 
   scene-bridge-e2e:
-    # Удалённый экран NeWS по N-OSI: байты сцены идут капсулами между двумя узлами,
-    # прямого UDP-пути между «хостом» и «зрителем» нет.
+    # Сцена NeWS идёт капсулами, и только тем узлам, кому разрешено.
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: build
         run: cargo build --release -p nosi-daemon
-      - name: scene bytes travel through capsules
+      - name: scene over capsules with view rights
         run: |
           set -e
           KEY_A=$(openssl rand -hex 32)
           KEY_B=$(openssl rand -hex 32)
-          ./target/release/nosi-tund --no-tun --bind 127.0.0.1:40871 --key-hex $KEY_A \
-            --scene 127.0.0.1:7201 --tofu --ui 127.0.0.1:8301 > a.log 2>&1 &
-          A=$!
+
+          start_a() {
+            ./target/release/nosi-tund --no-tun --bind 127.0.0.1:40871 --key-hex $KEY_A \
+              --scene 127.0.0.1:7201 --ui 127.0.0.1:8301 --tofu "$@" > a.log 2>&1 &
+            A=$!
+          }
+          start_b() {
+            ./target/release/nosi-tund --no-tun --bind 127.0.0.1:40872 --key-hex $KEY_B \
+              --peer 127.0.0.1:40871 --tofu --scene 127.0.0.1:7202 --ui 127.0.0.1:8302 > b.log 2>&1 &
+            B=$!
+          }
+          wait_tunnel() {
+            for i in $(seq 1 30); do
+              curl -fsS --max-time 2 http://127.0.0.1:8301/status.json 2>/dev/null | grep -q 'tunnels.:1' && return 0
+              sleep 1
+            done
+            return 1
+          }
+          cleanup() { kill ${A:-} ${B:-} 2>/dev/null || true; }
+          trap cleanup EXIT
+
+          echo "--- сцена запрещена: в allow чужой id"
+          start_a --scene-allow 0000000000000000
           sleep 2
-          ./target/release/nosi-tund --no-tun --bind 127.0.0.1:40872 --key-hex $KEY_B \
-            --peer 127.0.0.1:40871 --tofu --scene 127.0.0.1:7202 --ui 127.0.0.1:8302 > b.log 2>&1 &
-          B=$!
-          trap 'kill $A $B 2>/dev/null || true' EXIT
-          for i in $(seq 1 30); do
-            curl -fsS --max-time 2 http://127.0.0.1:8301/status.json 2>/dev/null | grep -q 'tunnels.:1' && break
-            sleep 1
-          done
-          python3 - <<'PY'
-          import socket, sys, time
-          host = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-          host.bind(("127.0.0.1", 0))
-          view = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-          view.bind(("127.0.0.1", 0))
-          view.settimeout(0.5)
-          payload = bytes(range(256)) * 8
-          view.sendto(b"\x02", ("127.0.0.1", 7202))
-          for _ in range(30):
-              host.sendto(payload, ("127.0.0.1", 7201))
-              try:
-                  data, _addr = view.recvfrom(65535)
-                  if data == payload:
-                      print("scene bridge ok:", len(data), "bytes over N-OSI")
-                      sys.exit(0)
-              except socket.timeout:
-                  pass
-              time.sleep(0.2)
-          print("scene bridge: payload did not arrive")
-          sys.exit(1)
-          PY
+          start_b
+          wait_tunnel || { echo tunnel-timeout; cat a.log b.log; exit 1; }
+          python3 scripts/scene_probe.py deny 127.0.0.1:7201 127.0.0.1:7202
+
+          echo "--- сцена разрешена конкретному узлу"
+          BID=$(curl -fsS http://127.0.0.1:8302/status.json | python3 -c "import sys,json;print(json.load(sys.stdin)['node'])")
+          cleanup
+          sleep 1
+          start_a --scene-allow "$BID"
+          sleep 2
+          start_b
+          wait_tunnel || { echo tunnel-timeout-2; cat a.log b.log; exit 1; }
+          python3 scripts/scene_probe.py expect 127.0.0.1:7201 127.0.0.1:7202
+          echo "view rights: denied, then allowed — as designed"

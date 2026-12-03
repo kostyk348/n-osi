@@ -122,6 +122,8 @@ mod node {
         eth: Option<String>,
         ui: Option<String>,
         scene: Option<String>,
+        /// Кому разрешено получать сцену (hex-id узлов). Пусто — всем туннелям.
+        scene_allow: Option<Vec<String>>,
     }
 
     fn die(msg: &str) -> ! {
@@ -163,6 +165,8 @@ tofu = true
 ui = "127.0.0.1:8099"
 # мост сцены: локальный UDP, который ходит по N-OSI (удалённый экран NeWS)
 # scene = "127.0.0.1:7201"
+# кому отдавать сцену (hex-id узлов через запятую). Пусто — всем туннелям.
+# scene_allow = ["3475f98bd59fcfc0"]
 "#
         .replace("KEYHEX", &key);
         std::fs::write(path, text).unwrap_or_else(|e| die(&format!("запись {path}: {e}")));
@@ -219,6 +223,7 @@ ui = "127.0.0.1:8099"
         let mut eth_iface = cfg.eth.clone();
         let mut ui = cfg.ui.clone();
         let mut scene_addr = cfg.scene.clone();
+        let mut scene_allow: Vec<String> = cfg.scene_allow.clone().unwrap_or_default();
         let mut doctor_mode = false;
 
         let mut it = args.into_iter();
@@ -248,6 +253,11 @@ ui = "127.0.0.1:8099"
                 "--eth" => eth_iface = Some(it.next().unwrap_or_else(|| die("--eth требует имя интерфейса"))),
                 "--ui" => ui = it.next(),
                 "--scene" => scene_addr = it.next(),
+                "--scene-allow" => {
+                    if let Some(v) = it.next() {
+                        scene_allow.extend(v.split(',').map(|x| x.trim().to_string()));
+                    }
+                }
                 "--help" | "-h" => {
                     help();
                     return;
@@ -409,6 +419,8 @@ ui = "127.0.0.1:8099"
                     }
                     d.tunnel_peers()
                 };
+                // права на просмотр: пусто — всем туннелям, иначе только разрешённым (fail-closed)
+                let peers = nosi_daemon::Daemon::scene_viewers(&peers, &scene_allow);
                 if let Some(app) = scene_app {
                     for data in &inbox {
                         let _ = sock.send_to(data, app);
@@ -513,6 +525,7 @@ ui = "127.0.0.1:8099"
   nosi-tund --config nosi.toml                  запустить из конфига (флаги перекрывают)
   nosi-tund --version                           версия бинаря
   nosi-tund --scene 127.0.0.1:7201              мост сцены: локальный UDP ↔ капсулы
+  nosi-tund --scene ... --scene-allow <hex,...> отдавать сцену только этим узлам
   nosi-tund --doctor                            проверить окружение
   nosi-tund --help                              эта страница
 
