@@ -124,6 +124,8 @@ mod node {
         scene: Option<String>,
         /// Кому разрешено получать сцену (hex-id узлов). Пусто — всем туннелям.
         scene_allow: Option<Vec<String>>,
+        /// Какие окна (id узлов) разрешено отдавать через мост. Пусто — все.
+        window_allow: Option<Vec<u32>>,
     }
 
     fn die(msg: &str) -> ! {
@@ -167,6 +169,8 @@ ui = "127.0.0.1:8099"
 # scene = "127.0.0.1:7201"
 # кому отдавать сцену (hex-id узлов через запятую). Пусто — всем туннелям.
 # scene_allow = ["3475f98bd59fcfc0"]
+# какие окна (id узлов) отдавать через мост; пусто — все
+# window_allow = [42]
 "#
         .replace("KEYHEX", &key);
         std::fs::write(path, text).unwrap_or_else(|e| die(&format!("запись {path}: {e}")));
@@ -224,6 +228,7 @@ ui = "127.0.0.1:8099"
         let mut ui = cfg.ui.clone();
         let mut scene_addr = cfg.scene.clone();
         let mut scene_allow: Vec<String> = cfg.scene_allow.clone().unwrap_or_default();
+        let mut window_allow: Vec<u32> = cfg.window_allow.clone().unwrap_or_default();
         let mut doctor_mode = false;
 
         let mut it = args.into_iter();
@@ -253,6 +258,11 @@ ui = "127.0.0.1:8099"
                 "--eth" => eth_iface = Some(it.next().unwrap_or_else(|| die("--eth требует имя интерфейса"))),
                 "--ui" => ui = it.next(),
                 "--scene" => scene_addr = it.next(),
+                "--window-allow" => {
+                    if let Some(v) = it.next() {
+                        window_allow.extend(v.split(',').filter_map(|x| x.trim().parse::<u32>().ok()));
+                    }
+                }
                 "--scene-allow" => {
                     if let Some(v) = it.next() {
                         scene_allow.extend(v.split(',').map(|x| x.trim().to_string()));
@@ -393,6 +403,7 @@ ui = "127.0.0.1:8099"
         let mut scene_sock: Option<std::net::UdpSocket> = None;
         let mut scene_app: Option<std::net::SocketAddr> = None;
         let mut scene_seq: u64 = 0;
+        let mut denied_windows: std::collections::HashSet<u32> = std::collections::HashSet::new();
         if let Some(addr) = &scene_addr {
             match std::net::UdpSocket::bind(addr) {
                 Ok(sock) => {
@@ -429,12 +440,21 @@ ui = "127.0.0.1:8099"
                 let mut buf = vec![0u8; 65535];
                 if let Ok((n, from)) = sock.recv_from(&mut buf) {
                     scene_app = Some(from);
-                    if !peers.is_empty() {
+                    // право read на конкретное окно: пиксели окна чужому узлу не уходят
+                    let allowed = match window_node_of(&buf[..n]) {
+                        Some(node) if !window_allow.is_empty() => window_allow.contains(&node),
+                        _ => true,
+                    };
+                    if allowed && !peers.is_empty() {
                         let mut d = daemon.lock().unwrap();
                         for p in peers {
                             if d.send_scene(p, scene_seq, &buf[..n]).is_ok() {
                                 scene_seq = scene_seq.wrapping_add(1);
                             }
+                        }
+                    } else if !allowed {
+                        if denied_windows.insert(window_node_of(&buf[..n]).unwrap_or(0)) {
+                            eprintln!("сцена: окну {} отказано (нет права read)", window_node_of(&buf[..n]).unwrap_or(0));
                         }
                     }
                 }
@@ -507,6 +527,14 @@ ui = "127.0.0.1:8099"
         }
     }
 
+    /// Идентификатор окна из пакета кадров (тег 5). Чужие пакеты — None.
+    fn window_node_of(pkt: &[u8]) -> Option<u32> {
+        if pkt.len() < 5 || pkt[0] != 5 {
+            return None;
+        }
+        Some(u32::from_be_bytes([pkt[1], pkt[2], pkt[3], pkt[4]]))
+    }
+
     /// `--help`: одна страница, без чтения исходников.
     fn help() {
         println!(
@@ -526,6 +554,7 @@ ui = "127.0.0.1:8099"
   nosi-tund --version                           версия бинаря
   nosi-tund --scene 127.0.0.1:7201              мост сцены: локальный UDP ↔ капсулы
   nosi-tund --scene ... --scene-allow <hex,...> отдавать сцену только этим узлам
+  nosi-tund --scene ... --window-allow 42      отдавать только окно 42 (пиксели)
   nosi-tund --doctor                            проверить окружение
   nosi-tund --help                              эта страница
 
