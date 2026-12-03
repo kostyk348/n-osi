@@ -1,26 +1,26 @@
-# N-OSI v0.2.1 — конфиг-файл и служба
+# N-OSI v0.3.0 — сцена ходит капсулами
 
 ## Новое
 
-- **`nosi.toml`.** `nosi-tund --init` создаёт конфиг со свежим ключом (права 600),
-  `--config nosi.toml` запускает узел из него. Флаги важнее файла — удобно временно менять
-  порт или адрес панели, не редактируя конфиг.
-- **`--key-file`** — идентичность из файла, без ключа в аргументах процесса.
-- **Лаунчеры берут конфиг сами:** `./nosi.toml` рядом, иначе `~/.config/nosi/nosi.toml`;
-  `nosi.cmd --init` создаёт файл в Windows.
-- **`scripts/install.sh`** — ставит бинарь в PATH, создаёт конфиг и systemd-юнит:
-  `sudo ./scripts/install.sh` — системная служба с TUN через `CAP_NET_ADMIN`,
-  без root — пользовательская служба в UDP-режиме.
-- **Юниты:** `packaging/nosi.service`, `packaging/nosi-user.service`.
+- **Мост сцены `--scene <udp-адрес>`.** Локальный UDP обменивается с пирами капсулами:
+  байты приложения заворачиваются в подписанные капсулы, чанкуются по MTU и собираются
+  на другой стороне. Опция `scene = "127.0.0.1:7201"` в `nosi.toml` тоже работает.
+- **Удалённый экран NeWS по N-OSI.** `nosi-news --push-scene 127.0.0.1:7201` (хост) и
+  `nosi-news --view 127.0.0.1:7202` (зритель) на разных узлах: сцена идёт только капсулами,
+  прямого UDP-пути между концами нет.
+- **Тихие логи хэндшейка.** HELLO/ACCEPT печатаются один раз на пира, а не каждый круг.
 
 ## Проверено
 
-- CI-шаг: `--init` → `grep key_hex` → `--doctor --config` (ubuntu + windows).
-- Локально на Windows: конфиг из `--init`, запуск `--config` с перекрытием `--bind/--ui`,
-  панель отдаёт `status.json`, `--doctor` подтверждает ключ и порт.
-- `nosi.cmd` с `nosi.toml` в каталоге запускает узел из файла.
+- `scene-bridge-e2e` в CI: 2 КБ payload из моста A в мост B только через капсулы.
+- Локально (Windows): два узла + NeWS-хост и NeWS-зритель → **11 объектов, 240 дельт за 6 с**,
+  `state_hash` совпадает.
 
 ## Артефакты
 
-- `nosi-v0.2.1-linux-x86_64.tar.gz` — `nosi-tund`, `bridge-demo`, `install.sh`, `packaging/`, `QUICKSTART.md`
-- `nosi-v0.2.1-win64.zip` — `nosi-tund.exe`, `bridge-demo.exe`, `nosi.cmd`, `QUICKSTART.md`
+- `nosi-v0.3.0-linux-x86_64.tar.gz` — `nosi-tund`, `bridge-demo`, `install.sh`, `packaging/`, `QUICKSTART.md`
+- `nosi-v0.3.0-win64.zip` — `nosi-tund.exe`, `bridge-demo.exe`, `nosi.cmd`, `QUICKSTART.md`
+
+## Дальше
+
+Права `read` на конкретное окно и ввод с удалённого экрана; затем DRM/KMS на живом TTY.
