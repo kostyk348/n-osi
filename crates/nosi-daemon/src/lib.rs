@@ -346,6 +346,11 @@ impl Daemon {
         !self.tunnels.is_empty()
     }
 
+    /// Пиры с исходящим туннелем — для шины сцены (мост «локальный UDP ↔ капсулы»).
+    pub fn tunnel_peers(&self) -> Vec<NodeId> {
+        self.tunnels.keys().copied().collect()
+    }
+
     /// Баланс кредитов «я → пир».
     pub fn credits_balance_to(&self, peer: NodeId) -> u64 {
         self.credits.balance(self.node.id, peer)

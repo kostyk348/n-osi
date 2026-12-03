@@ -121,6 +121,7 @@ mod node {
         no_tun: Option<bool>,
         eth: Option<String>,
         ui: Option<String>,
+        scene: Option<String>,
     }
 
     fn die(msg: &str) -> ! {
@@ -160,6 +161,8 @@ key_hex = "KEYHEX"
 tofu = true
 # панель состояния
 ui = "127.0.0.1:8099"
+# мост сцены: локальный UDP, который ходит по N-OSI (удалённый экран NeWS)
+# scene = "127.0.0.1:7201"
 "#
         .replace("KEYHEX", &key);
         std::fs::write(path, text).unwrap_or_else(|e| die(&format!("запись {path}: {e}")));
@@ -215,6 +218,7 @@ ui = "127.0.0.1:8099"
         let mut no_tun = cfg.no_tun.unwrap_or(false);
         let mut eth_iface = cfg.eth.clone();
         let mut ui = cfg.ui.clone();
+        let mut scene_addr = cfg.scene.clone();
         let mut doctor_mode = false;
 
         let mut it = args.into_iter();
@@ -243,6 +247,7 @@ ui = "127.0.0.1:8099"
                 "--no-tun" => no_tun = true,
                 "--eth" => eth_iface = Some(it.next().unwrap_or_else(|| die("--eth требует имя интерфейса"))),
                 "--ui" => ui = it.next(),
+                "--scene" => scene_addr = it.next(),
                 "--help" | "-h" => {
                     help();
                     return;
@@ -372,9 +377,56 @@ ui = "127.0.0.1:8099"
             Some(_) => Some(PeerAddr::Eth(nosi_eth::BROADCAST)),
             None => peer.map(PeerAddr::Udp),
         };
+        // --- мост сцены: локальный UDP ↔ капсулы (удалённый экран NeWS по N-OSI).
+        // NeWS (--serve-scene / --view) говорит обычным UDP, а узел заворачивает
+        // эти же байты в подписанные капсулы и чанкует по MTU.
+        let mut scene_sock: Option<std::net::UdpSocket> = None;
+        let mut scene_app: Option<std::net::SocketAddr> = None;
+        let mut scene_seq: u64 = 0;
+        if let Some(addr) = &scene_addr {
+            match std::net::UdpSocket::bind(addr) {
+                Ok(sock) => {
+                    sock.set_nonblocking(true).ok();
+                    let local = sock.local_addr().map(|a| a.to_string()).unwrap_or_default();
+                    println!("мост сцены: udp {local} ↔ капсулы (--scene)");
+                    scene_sock = Some(sock);
+                }
+                Err(e) => eprintln!("мост сцены {addr}: {e}"),
+            }
+        }
         let started = Instant::now();
         let mut seen_errors: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // приветствия печатаем один раз на пира: повторные HELLO/ACCEPT — норма хэндшейка
+        let mut greeted: std::collections::HashSet<([u8; 8], u8)> = std::collections::HashSet::new();
         loop {
+            // Шина сцены: дельты от пиров → локальному приложению, пакеты приложения → пирам.
+            if let Some(sock) = &scene_sock {
+                let mut inbox: Vec<Vec<u8>> = Vec::new();
+                let peers = {
+                    let mut d = daemon.lock().unwrap();
+                    while let Some((_p, _s, data)) = d.take_scene() {
+                        inbox.push(data);
+                    }
+                    d.tunnel_peers()
+                };
+                if let Some(app) = scene_app {
+                    for data in &inbox {
+                        let _ = sock.send_to(data, app);
+                    }
+                }
+                let mut buf = vec![0u8; 65535];
+                if let Ok((n, from)) = sock.recv_from(&mut buf) {
+                    scene_app = Some(from);
+                    if !peers.is_empty() {
+                        let mut d = daemon.lock().unwrap();
+                        for p in peers {
+                            if d.send_scene(p, scene_seq, &buf[..n]).is_ok() {
+                                scene_seq = scene_seq.wrapping_add(1);
+                            }
+                        }
+                    }
+                }
+            }
             let mut d = daemon.lock().unwrap();
             // часы демона: реальное время с запуска (мс)
             d.clock_ms = started.elapsed().as_millis() as u64;
@@ -398,10 +450,14 @@ ui = "127.0.0.1:8099"
             let res = d.handle_datagram(&pkt, from, &mut *writer, &mut catalog, &identity, tofu);
             match res {
                 Ok(Handle::Hello { peer, .. }) => {
-                    println!("handshake: HELLO от {:016x} (ответ отправлен)", u64::from_be_bytes(peer));
+                    if greeted.insert((peer, 0u8)) {
+                        println!("handshake: HELLO от {:016x} (ответ отправлен)", u64::from_be_bytes(peer));
+                    }
                 }
                 Ok(Handle::Accept { peer }) => {
-                    println!("handshake: ACCEPT от {:016x}, отправляю свою Capability", u64::from_be_bytes(peer));
+                    if greeted.insert((peer, 1u8)) {
+                        println!("handshake: ACCEPT от {:016x}, отправляю свою Capability", u64::from_be_bytes(peer));
+                    }
                     if caps_sent.insert(peer) {
                         let _ = d.send_my_cap(peer);
                     }
@@ -456,6 +512,7 @@ ui = "127.0.0.1:8099"
   nosi-tund --init [nosi.toml]                  создать конфиг со свежим ключом
   nosi-tund --config nosi.toml                  запустить из конфига (флаги перекрывают)
   nosi-tund --version                           версия бинаря
+  nosi-tund --scene 127.0.0.1:7201              мост сцены: локальный UDP ↔ капсулы
   nosi-tund --doctor                            проверить окружение
   nosi-tund --help                              эта страница
 

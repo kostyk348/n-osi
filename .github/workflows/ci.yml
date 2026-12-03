@@ -186,3 +186,53 @@ jobs:
           if (-not (Select-String -Path nosi-test.toml -Pattern 'key_hex' -Quiet)) { throw 'config has no key' }
           ./target/release/nosi-tund.exe --doctor --config nosi-test.toml
           if ($LASTEXITCODE -ne 0) { throw "doctor failed: $LASTEXITCODE" }
+
+  scene-bridge-e2e:
+    # Удалённый экран NeWS по N-OSI: байты сцены идут капсулами между двумя узлами,
+    # прямого UDP-пути между «хостом» и «зрителем» нет.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: build
+        run: cargo build --release -p nosi-daemon
+      - name: scene bytes travel through capsules
+        run: |
+          set -e
+          KEY_A=$(openssl rand -hex 32)
+          KEY_B=$(openssl rand -hex 32)
+          ./target/release/nosi-tund --no-tun --bind 127.0.0.1:40871 --key-hex $KEY_A \
+            --scene 127.0.0.1:7201 --tofu --ui 127.0.0.1:8301 > a.log 2>&1 &
+          A=$!
+          sleep 2
+          ./target/release/nosi-tund --no-tun --bind 127.0.0.1:40872 --key-hex $KEY_B \
+            --peer 127.0.0.1:40871 --tofu --scene 127.0.0.1:7202 --ui 127.0.0.1:8302 > b.log 2>&1 &
+          B=$!
+          trap 'kill $A $B 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            curl -fsS --max-time 2 http://127.0.0.1:8301/status.json 2>/dev/null | grep -q 'tunnels.:1' && break
+            sleep 1
+          done
+          python3 - <<'PY'
+          import socket, sys, time
+          host = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+          host.bind(("127.0.0.1", 0))
+          view = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+          view.bind(("127.0.0.1", 0))
+          view.settimeout(0.5)
+          payload = bytes(range(256)) * 8
+          view.sendto(b"\x02", ("127.0.0.1", 7202))
+          for _ in range(30):
+              host.sendto(payload, ("127.0.0.1", 7201))
+              try:
+                  data, _addr = view.recvfrom(65535)
+                  if data == payload:
+                      print("scene bridge ok:", len(data), "bytes over N-OSI")
+                      sys.exit(0)
+              except socket.timeout:
+                  pass
+              time.sleep(0.2)
+          print("scene bridge: payload did not arrive")
+          sys.exit(1)
+          PY
