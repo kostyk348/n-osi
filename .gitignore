@@ -1,1 +1,6 @@
 /target
+
+# настройки панели — локальные
+nosi-control.ini
+nosi.key
+nosi-b.key
