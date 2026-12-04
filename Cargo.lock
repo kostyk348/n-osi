@@ -246,8 +246,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "nosi-control"
+version = "0.5.0"
+
+[[package]]
 name = "nosi-daemon"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "nosi-carrier",
  "nosi-eth",

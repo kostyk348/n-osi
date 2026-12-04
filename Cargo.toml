@@ -10,6 +10,7 @@ members = [
     "crates/nosi-l5-surface",
     "crates/nosi-carrier",
     "crates/nosi-daemon",
+    "crates/nosi-control",
     "crates/nosi-tun",
     "crates/nosi-node",
 ]
