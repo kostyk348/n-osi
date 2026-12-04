@@ -75,14 +75,7 @@ impl Config {
 
     fn save(&self, path: &Path) {
         let body = format!(
-            "node_port={}
-ui_port={}
-bridge_port={}
-serve={}
-peer={}
-tofu={}
-verbose={}
-",
+            "node_port={}\nui_port={}\nbridge_port={}\nserve={}\npeer={}\ntofu={}\nverbose={}\n",
             self.node_port,
             self.ui_port,
             self.bridge_port,
