@@ -1,4 +1,4 @@
-# N-OSI v0.5.1 — панель управления для человека
+# N-OSI v0.5.2 — из коробки, без ключей и терминала
 
 ## Новое
 
@@ -13,7 +13,16 @@
 - **`N-OSI.cmd` / `nosi-panel.sh`** — вход в один клик; панель сама открывает браузер.
 - Настройки хранятся в `nosi-control.ini` рядом с программой.
 
+## Исправлено
+
+- **Ключ создаётся сам.** Раньше из свежего архива узел не стартовал: «нет nosi.key».
+  Теперь панель генерирует ключ системным CSPRNG (`RtlGenRandom` / `/dev/urandom`)
+  и кладёт рядом; на Unix — права 600.
+
 ## Проверено
+
+- Чистая папка (только panel + node + site-demo): «Запустить» → `nosi.key` появился,
+  узел поднялся на 41999, панель узла 200.
 
 - Панель: `GET /page` → 200, 2693 байта (демо-страница), `POST /start` →
   узел поднимается на **выбранных** портах 41666/8166, панель узла отвечает 200.
@@ -23,6 +32,6 @@
 
 ## Артефакты
 
-`nosi-v0.5.1-win64.zip` (N-OSI.cmd, nosi-control.exe, nosi-tund.exe, bridge-demo.exe,
-site-demo/), `nosi-v0.5.1-linux-x86_64.tar.gz` (nosi-control, nosi-panel.sh, install.sh),
+`nosi-v0.5.2-win64.zip` (N-OSI.cmd, nosi-control.exe, nosi-tund.exe, bridge-demo.exe,
+site-demo/), `nosi-v0.5.2-linux-x86_64.tar.gz` (nosi-control, nosi-panel.sh, install.sh),
 `SHA256SUMS.txt`.

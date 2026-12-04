@@ -314,6 +314,79 @@ fn handle(mut s: TcpStream, app: Arc<Mutex<App>>) -> std::io::Result<()> {
     }
 }
 
+/// Создать nosi.key, если его нет: 32 случайных байта из системного источника.
+fn ensure_key(dir: &Path) -> Result<String, String> {
+    let path = dir.join("nosi.key");
+    if let Ok(s) = std::fs::read_to_string(&path) {
+        let k: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+        if k.len() == 64 && k.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Ok(k);
+        }
+    }
+    let mut bytes = [0u8; 32];
+    fill_random(&mut bytes)?;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::write(&path, format!("{hex}
+")).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(hex)
+}
+
+#[cfg(unix)]
+fn fill_random(buf: &mut [u8]) -> Result<(), String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open("/dev/urandom").map_err(|e| e.to_string())?;
+    f.read_exact(buf).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+fn fill_random(buf: &mut [u8]) -> Result<(), String> {
+    // RtlGenRandom (SystemFunction036) из advapi32 — системный CSPRNG, без зависимостей
+    type Fn = unsafe extern "system" fn(*mut u8, u32) -> u8;
+    unsafe {
+        let lib = libloading_windows_load("advapi32.dll")?;
+        let sym = libloading_windows_sym(lib, b"SystemFunction036 ")?;
+        let f: Fn = std::mem::transmute(sym);
+        if f(buf.as_mut_ptr(), buf.len() as u32) == 0 {
+            return Err("RtlGenRandom отказал".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+unsafe fn libloading_windows_load(name: &str) -> Result<*mut std::ffi::c_void, String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(name: *const u8) -> *mut std::ffi::c_void;
+    }
+    let cname: Vec<u8> = name.bytes().chain(std::iter::once(0)).collect();
+    let h = LoadLibraryA(cname.as_ptr());
+    if h.is_null() {
+        Err(format!("не загрузилась {name}"))
+    } else {
+        Ok(h)
+    }
+}
+
+#[cfg(windows)]
+unsafe fn libloading_windows_sym(lib: *mut std::ffi::c_void, name: &[u8]) -> Result<usize, String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetProcAddress(lib: *mut std::ffi::c_void, name: *const u8) -> usize;
+    }
+    let p = GetProcAddress(lib, name.as_ptr());
+    if p == 0 {
+        Err("нет SystemFunction036 в advapi32".into())
+    } else {
+        Ok(p)
+    }
+}
+
 /// Аргументы для показа: значение ключа заменяется.
 fn mask_args(args: &[String]) -> String {
     let mut out: Vec<String> = Vec::with_capacity(args.len());
@@ -415,17 +488,22 @@ fn start_node(a: &mut App, cfg: &Config, path: &Path) -> Result<(), String> {
         args.push("--verbose".into());
     }
 
-    // ключ: nosi.key рядом с exe, в текущей папке или выше по дереву
-    match find_key(&dir) {
-        Some(k) => {
-            args.push("--key-hex".into());
-            args.push(k);
-        }
-        None => {
-            a.note = "нет ключа nosi.key: положите файл рядом или запустите nosi.cmd один раз".into();
-            return Err(a.note.clone());
-        }
-    }
+    // ключ: ищем рядом; если нет — создаём автоматически (человеку не нужно знать про ключи)
+    let key = match find_key(&dir) {
+        Some(k) => k,
+        None => match ensure_key(&dir) {
+            Ok(k) => {
+                a.note = "ключ создан автоматически (nosi.key)".into();
+                k
+            }
+            Err(e) => {
+                a.note = format!("не смогла создать ключ: {e}");
+                return Err(a.note.clone());
+            }
+        },
+    };
+    args.push("--key-hex".into());
+    args.push(key);
 
     let exe = if cfg!(windows) { dir.join("nosi-tund.exe") } else { dir.join("nosi-tund") };
     if !exe.is_file() {
@@ -819,6 +897,20 @@ mod tests {
         assert!(html.contains("&lt;site &amp; demo&gt;"), "значения экранированы");
         assert!(!html.contains("{{NODE_PORT}}"), "плейсхолдеры заменены");
         assert!(html.contains("/state"));
+    }
+
+    #[test]
+    fn key_is_created_when_missing() {
+        let dir = std::env::temp_dir().join("nosi-control-key");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let k = ensure_key(&dir).expect("ключ");
+        assert_eq!(k.len(), 64);
+        assert!(k.chars().all(|c| c.is_ascii_hexdigit()));
+        // второй вызов читает тот же ключ, а не создаёт новый
+        let again = ensure_key(&dir).expect("ключ повторно");
+        assert_eq!(k, again);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
