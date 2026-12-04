@@ -1,6 +1,6 @@
 [package]
 name = "nosi-control"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "Панель управления: порты, папка, друг, запуск узла N-OSI и окна NeWS из браузера"

@@ -1,4 +1,4 @@
-# N-OSI v0.5.0 — панель управления для человека
+# N-OSI v0.5.1 — панель управления для человека
 
 ## Новое
 
@@ -23,6 +23,6 @@
 
 ## Артефакты
 
-`nosi-v0.5.0-win64.zip` (N-OSI.cmd, nosi-control.exe, nosi-tund.exe, bridge-demo.exe,
-site-demo/), `nosi-v0.5.0-linux-x86_64.tar.gz` (nosi-control, nosi-panel.sh, install.sh),
+`nosi-v0.5.1-win64.zip` (N-OSI.cmd, nosi-control.exe, nosi-tund.exe, bridge-demo.exe,
+site-demo/), `nosi-v0.5.1-linux-x86_64.tar.gz` (nosi-control, nosi-panel.sh, install.sh),
 `SHA256SUMS.txt`.

@@ -51,10 +51,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: build (windows, node + bridge demo)
+      - name: build (windows, node + bridge demo + panel)
         run: |
           cargo build --release -p nosi-daemon
           cargo build --release -p nosi-daemon --example bridge-demo
+          cargo build --release -p nosi-control
       - name: package and upload
         shell: bash
         env:
