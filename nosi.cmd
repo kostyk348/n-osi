@@ -36,7 +36,14 @@ set /p KEY=<"%KEYFILE%"
 
 rem TUN на Windows недоступен: узел работает по UDP. Сервер и панель — работают.
 set "ARGS=%*"
-if "%ARGS%"=="" set "ARGS=--serve .\site-demo --ui 127.0.0.1:8099"
+if "%ARGS%"=="" (
+  if exist "site-demo" (
+    set "ARGS=--serve .\site-demo --ui 127.0.0.1:8099"
+  ) else (
+    echo   ! папки site-demo нет рядом — отдаю эту папку вместе с ней
+    set "ARGS=--serve . --ui 127.0.0.1:8099"
+  )
+)
 echo !ARGS! | findstr /C:"--peer" >nul && echo !ARGS! | findstr /C:"--tofu" >nul
 if errorlevel 1 (
   if not errorlevel 2 (

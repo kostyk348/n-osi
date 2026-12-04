@@ -1,25 +1,23 @@
-# N-OSI v0.3.1 — сцену получают только те, кому разрешено
+# N-OSI v0.4.0 — «скачал и работает»
 
 ## Новое
 
-- **`--scene-allow <hex,...>`** (и `scene_allow = [...]` в `nosi.toml`): список узлов, которым
-  мост сцены отдаёт данные. Пусто — всем туннелям (доверенная сеть). Непусто — **fail-closed**:
-  туннель есть, права нет — байты не уходят.
-- Фильтр вынесен в `Daemon::scene_viewers()` и покрыт юнит-тестом (пусто / точный hex / чужой id / мусор).
-- CI теперь проверяет обе стороны: сначала «запрещено — не доставлено», затем «разрешено —
-  доставлено», на двух реальных узлах.
+- **`site-demo` в архиве.** Раньше `nosi.cmd` по умолчанию делал `--serve .\site-demo`,
+  а самой папки в zip не было — первый запуск заканчивался пустой страницей. Теперь
+  демо-страница едет вместе с бинарём, в tar.gz тоже.
+- **`nosi.cmd` устойчив к раскладке:** если `site-demo` рядом нет, отдаётся текущая
+  папка — вместо непонятной ошибки.
+- **Право чтения на конкретное окно:** `--window-allow <id,...>` и `window_allow`
+  в `nosi.toml`; чужому окну мост не отправляет ни байта.
 
-## Проверено локально (Windows)
+## Проверено
 
-Два узла, разные ключи, мосты сцены; `scene_probe.py`:
-- allow с чужим id → `OK: payload denied (no read right)`;
-- allow с id зрителя → `OK: payload delivered through capsules`.
+- CI: `test`, `tun-e2e`, `eth-e2e`, `netns-e2e`, `bridge-e2e`, `win-e2e`,
+  `scene-bridge-e2e` — success.
+- Локально: скачанный архив → `nosi-tund --serve site-demo --no-tun --ui` →
+  страница по N-OSI отдаётся HTTP 200 (проверка в отчёте).
 
 ## Артефакты
 
-- `nosi-v0.3.1-linux-x86_64.tar.gz` — `nosi-tund`, `bridge-demo`, `install.sh`, `packaging/`, `QUICKSTART.md`
-- `nosi-v0.3.1-win64.zip` — `nosi-tund.exe`, `bridge-demo.exe`, `nosi.cmd`, `QUICKSTART.md`
-
-## Дальше
-
-Ввод с удалённого экрана (мышь/клавиатура через Capability), затем DRM/KMS на живом TTY.
+`nosi-v0.4.0-win64.zip` (nosi-tund.exe, bridge-demo.exe, nosi.cmd, QUICKSTART.md, site-demo/),
+`nosi-v0.4.0-linux-x86_64.tar.gz` (+ install.sh, packaging/), `SHA256SUMS.txt`.

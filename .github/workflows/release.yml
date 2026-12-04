@@ -27,9 +27,10 @@ jobs:
           cp scripts/install.sh dist/
           cp -r packaging dist/
           cp docs/QUICKSTART.md dist/
+          cp -r site-demo dist/site-demo
           cd dist
           sha256sum nosi-tund bridge-demo > SHA256SUMS.txt
-          tar czf "nosi-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" nosi-tund bridge-demo install.sh packaging QUICKSTART.md SHA256SUMS.txt
+          tar czf "nosi-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" nosi-tund bridge-demo install.sh packaging QUICKSTART.md site-demo SHA256SUMS.txt
       - name: create release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -60,7 +61,8 @@ jobs:
           cp target/release/examples/bridge-demo.exe dist/bridge-demo.exe
           cp nosi.cmd dist/nosi.cmd
           cp docs/QUICKSTART.md dist/QUICKSTART.md
+          cp -r site-demo dist/site-demo
           cd dist
           sha256sum nosi-tund.exe bridge-demo.exe > SHA256SUMS.txt
-          7z a "nosi-${GITHUB_REF_NAME}-win64.zip" nosi-tund.exe bridge-demo.exe nosi.cmd QUICKSTART.md SHA256SUMS.txt
+          7z a "nosi-${GITHUB_REF_NAME}-win64.zip" nosi-tund.exe bridge-demo.exe nosi.cmd QUICKSTART.md site-demo SHA256SUMS.txt
           gh release upload "${GITHUB_REF_NAME}" "nosi-${GITHUB_REF_NAME}-win64.zip" SHA256SUMS.txt --clobber
