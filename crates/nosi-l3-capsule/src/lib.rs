@@ -340,7 +340,7 @@ mod tests {
                 payload: (0..n).map(|i| (i % 251) as u8).collect(),
             };
             let enc = encode_normalized(&c);
-            let ok = STEPS.contains(&enc.len()) || (enc.len() > 1400 && enc.len() % 1024 == 0);
+            let ok = STEPS.contains(&enc.len()) || (enc.len() > 1400 && enc.len().is_multiple_of(1024));
             assert!(ok, "размер {} не из бакета", enc.len());
             let p = parse(&enc).unwrap();
             assert_eq!(p.payload, c.payload, "паддинг не снят корректно");

@@ -25,6 +25,30 @@ jobs:
           ./target/debug/nosi-tund --doctor --config nosi-test.toml || true
           ./target/debug/nosi-tund --doctor --config nosi-test.toml 2>&1 | grep -q 'ключ: 32 байта hex'
 
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      # Гейт на классы-ошибки (баги), а не на стиль: correctness/suspicious/perf
+      # группы + неиспользованные Result'ы. Стилевые классы не блокируют CI.
+      - name: clippy — correctness, suspicious, perf, must_use
+        run: cargo clippy --workspace --all-targets -- -D clippy::correctness -D clippy::suspicious -D clippy::perf -D unused_must_use
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: RustSec — уязвимости зависимостей блокируют PR
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit
+
   tun-root:
     runs-on: ubuntu-latest
     steps:

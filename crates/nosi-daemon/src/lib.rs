@@ -1496,7 +1496,7 @@ mod tests {
                 // датаграмма связывается до второго лока — иначе самоблокировка
                 // на временном MutexGuard внутри if let
                 let mut guard = d.lock().unwrap();
-                guard.tick();
+                let _ = guard.tick();
                 let got = guard.carrier.try_recv();
                 drop(guard);
                 if let Some((pkt, from)) = got {
@@ -1676,7 +1676,7 @@ mod tests {
         let addr_b = da.carrier.local_addr().unwrap();
         let addr_c = dc.carrier.local_addr().unwrap();
 
-        let (mut da, mut db) = handshake_pair(da, db); // B ↔ A
+        let (mut da, db) = handshake_pair(da, db); // B ↔ A
         let (mut dc, mut db) = handshake_pair(dc, db); // C ↔ A
 
         da.establish_out(db.node.id, addr_a, db.issue_tunnel_cap().unwrap(), 1_000_000);
@@ -1893,7 +1893,7 @@ mod tests {
         let db = Daemon::new(MeshNode::from_identity(ib()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
         let dc = Daemon::new(MeshNode::from_identity(ic()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
         // прямые сессии: A—B и C—B
-        let (mut da, mut db) = handshake_pair(da, db);
+        let (mut da, db) = handshake_pair(da, db);
         let (mut dc, mut db) = handshake_pair(dc, db);
         let (id_a, id_c) = (da.node.id, dc.node.id);
         // handshake_pair ставит серверной стороне фиктивный адрес — транзитному B
@@ -2012,7 +2012,7 @@ mod tests {
         let da = Daemon::new(MeshNode::from_identity(ia()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
         let db = Daemon::new(MeshNode::from_identity(ib()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
         let dc = Daemon::new(MeshNode::from_identity(ic()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
-        let (mut da, mut db) = handshake_pair(da, db);
+        let (mut da, db) = handshake_pair(da, db);
         let (mut dc, mut db) = handshake_pair(dc, db);
         let (id_a, id_b, id_c) = (da.node.id, db.node.id, dc.node.id);
         db.peer_session(id_a, da.carrier.local_addr().unwrap());
