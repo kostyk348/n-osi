@@ -263,7 +263,7 @@ impl MeshNode {
     }
 }
 
-/// --- M1: вход в сеть с нуля --------------------------------------------------
+// --- M1: вход в сеть с нуля --------------------------------------------------
 
 /// Начальные кредиты, выдаваемые свежезахендшейченному пиру (bootstrap, конфликт к.3).
 pub const BOOTSTRAP_CREDITS: u64 = 4096;
@@ -273,7 +273,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()).collect()
@@ -495,7 +495,7 @@ pub mod handshake {
     }
 }
 
-/// --- M2: реальная крипта ------------------------------------------------------
+// --- M2: реальная крипта ------------------------------------------------------
 
 pub use handshake::HandshakeErr;
 
@@ -510,8 +510,14 @@ pub struct Identity {
 
 impl Identity {
     pub fn generate() -> Self {
-        let ed = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
-        let x = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
+        // Два независимых сида — как раньше (OsRng через rand_core до dalek 3,
+        // теперь напрямую getrandom; трейты RNG не нужны).
+        let mut ed_seed = [0u8; 32];
+        let mut x_seed = [0u8; 32];
+        getrandom::fill(&mut ed_seed).expect("CSPRNG недоступен");
+        getrandom::fill(&mut x_seed).expect("CSPRNG недоступен");
+        let ed = ed25519_dalek::SigningKey::from_bytes(&ed_seed);
+        let x = x25519_dalek::StaticSecret::from(x_seed);
         let x_pub = x25519_dalek::PublicKey::from(&x);
         Self { ed, x, x_pub }
     }

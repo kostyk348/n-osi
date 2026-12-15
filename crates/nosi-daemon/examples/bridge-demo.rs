@@ -54,7 +54,7 @@ fn main() {
             let mut tun = NullTun;
             let mut guard = d.lock().unwrap();
             guard.clock_ms += 1;
-            guard.tick();
+            let _ = guard.tick();
             let got = guard.carrier.try_recv();
             drop(guard);
             if let Some((pkt, from)) = got {

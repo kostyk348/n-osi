@@ -144,7 +144,7 @@ sudo nosi-tund --eth eth0 --no-tun --key-hex <hex64> --tofu \
 
 | Job | What it proves |
 |---|---|
-| `test` (ubuntu + windows) | 71 tests on two OSes |
+| `test` (ubuntu + windows) | 81 tests on two OSes |
 | `tun-root` | a real `nosi0` TUN is created via ioctl |
 | `tun-e2e` | two daemons, `ping` through the overlay + `curl` of a site |
 | `eth-root` | real AF_PACKET on a veth pair |
