@@ -6,4 +6,4 @@ license = "AGPL-3.0-or-later"
 
 [dependencies]
 ed25519-dalek = "3"
-sha2 = "0.10"
+sha2 = "0.11"
