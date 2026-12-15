@@ -419,6 +419,7 @@ ui = "127.0.0.1:8099"
         let mut seen_errors: std::collections::HashSet<String> = std::collections::HashSet::new();
         // приветствия печатаем один раз на пира: повторные HELLO/ACCEPT — норма хэндшейка
         let mut greeted: std::collections::HashSet<([u8; 8], u8)> = std::collections::HashSet::new();
+        let mut last_keepalive = std::time::Instant::now();
         loop {
             // Шина сцены: дельты от пиров → локальному приложению, пакеты приложения → пирам.
             if let Some(sock) = &scene_sock {
@@ -464,6 +465,16 @@ ui = "127.0.0.1:8099"
             d.clock_ms = started.elapsed().as_millis() as u64;
             let _ = d.tick(); // ретрансмиты + пакетный ACK
             let _ = d.hello_candidates(); // discovery: hello обнаруженным через gossip
+            // keepalive/роуминг: каждые 15 с — свежий подписанный hello каждому пиру.
+            // Приёмное hello перезаписывает адрес сессии, NAT-привязка живёт,
+            // соединение восстанавливается после сна или смены сети без рестарта.
+            if last_keepalive.elapsed() >= Duration::from_secs(15) {
+                last_keepalive = std::time::Instant::now();
+                let hello = handshake2::hello2(&identity);
+                for (_pid, addr) in d.session_addrs() {
+                    let _ = d.carrier.send_to(&hello, addr);
+                }
+            }
             if hello_target.is_some() && !sent_cap {
                 if d.tunnel_ready() {
                     sent_cap = true;

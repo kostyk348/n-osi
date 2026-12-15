@@ -55,6 +55,48 @@ pub fn parse_request_path(req: &[u8]) -> Option<String> {
     it.next().map(|p| p.to_string())
 }
 
+/// Метод и путь из первой строки запроса; неразборчиво → None.
+pub fn parse_request_method_path(req: &[u8]) -> Option<(String, String)> {
+    let s = std::str::from_utf8(req).ok()?;
+    let line = s.lines().next()?;
+    let mut it = line.split_whitespace();
+    let method = it.next()?.to_string();
+    let path = it.next()?.to_string();
+    Some((method, path))
+}
+
+/// Content-Type по расширению: без него браузер не рендерит css/js/картинки.
+pub fn content_type_for(path: &str) -> &'static str {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
+        "json" => "application/json",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "wasm" => "application/wasm",
+        "pdf" => "application/pdf",
+        "mp4" => "video/mp4",
+        "txt" | "md" | "log" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Минимальный HTTP-ответ с Content-Type, Content-Length и keep-alive.
+pub fn http_response_typed(status: &str, body: &[u8], content_type: &str) -> Vec<u8> {
+    let mut r = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+        body.len()
+    ).into_bytes();
+    r.extend_from_slice(body);
+    r
+}
+
 /// Минимальный HTTP-ответ с Content-Length и Connection: close.
 pub fn http_response(status: &str, body: &[u8]) -> Vec<u8> {
     let mut r = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
@@ -347,6 +389,12 @@ impl Daemon {
     }
 
     /// Пиры с исходящим туннелем — для шины сцены (мост «локальный UDP ↔ капсулы»).
+    /// Адреса сессий пиров: keepalive шлёт hello на каждый — обновляет NAT-привязку
+    /// и сессию (роуминг: приёмное hello перезаписывает адрес, см. handle_datagram).
+    pub fn session_addrs(&self) -> Vec<(NodeId, PeerAddr)> {
+        self.sessions.iter().map(|(k, v)| (*k, v.clone())).collect()
+    }
+
     pub fn tunnel_peers(&self) -> Vec<NodeId> {
         self.tunnels.keys().copied().collect()
     }
@@ -615,6 +663,82 @@ impl Daemon {
         Ok(())
     }
 
+    /// Отправка одного HTTP-чанка: ровно один конверт (единица flow control).
+    pub fn send_http_chunk(
+        &mut self, peer_id: NodeId, kind: u8, req_id: u64, idx: u16, total: u16, chunk: &[u8],
+    ) -> Result<(), DaemonErr> {
+        let mut payload = Vec::with_capacity(HTTP_MIN_LEN + chunk.len());
+        payload.push(kind);
+        payload.extend_from_slice(&req_id.to_be_bytes());
+        payload.extend_from_slice(&idx.to_be_bytes());
+        payload.extend_from_slice(&total.to_be_bytes());
+        payload.extend_from_slice(chunk);
+        self.send_capsule(peer_id, SCHEMA_HTTP, payload)
+    }
+
+    /// Верхняя оценка стоимости конверта HTTP-чанка: предпроверка кредита с запасом.
+    pub fn http_chunk_cost_hi(&self, chunk_len: usize) -> u64 {
+        (HTTP_MIN_LEN + chunk_len + 256) as u64
+    }
+
+    /// Потоковая HTTP-отправка: чанки уходят по мере кредитного окна, окно
+    /// закрывается ACK-ами приёмника. Кредит ждём БЕЗ удержания мьютекса демона —
+    /// главный цикл в это время обрабатывает пакеты/ACK/ретрансмиты. Гонка
+    /// нескольких параллельных соединений закрыта повторной попыткой после
+    /// NoCredit (списание и предпроверка не атомарны).
+    pub fn send_http_stream(
+        daemon: &std::sync::Arc<std::sync::Mutex<Daemon>>,
+        peer_id: NodeId,
+        kind: u8,
+        req_id: u64,
+        data: &[u8],
+        wait: std::time::Duration,
+    ) -> Result<(), DaemonErr> {
+        let total = data.len().div_ceil(HTTP_CHUNK).max(1) as u16;
+        // Надёжный путь моста: чанк обязан дойти, поэтому ретраев много (больше,
+        // чем дейтаграммному пути TUN): недоставленный чанк после исчерпания
+        // попыток дропается и сборка у приёмника вечно не сходится. Повторная
+        // отправка чанка безопасна: приёмник перезаписывает слот по idx.
+        {
+            let mut d = daemon.lock().unwrap();
+            d.max_retx = d.max_retx.max(64);
+        }
+        for (i, chunk) in data.chunks(HTTP_CHUNK).enumerate() {
+            let cost = daemon.lock().unwrap().http_chunk_cost_hi(chunk.len());
+            let deadline = std::time::Instant::now() + wait;
+            loop {
+                let mut d = daemon.lock().unwrap();
+                // Надёжный стрим: (а) окно в полёте ≤ 4 чанков (~240 КБ) — burst
+                // больше rcvbuf приёмника теряется в ядре; (б) адаптивный рост
+                // ретрай-таймаута до секунд не даёт потерянному чанку успеть
+                // ретранслироваться — клампим на время стрима.
+                d.retx_timeout_ms = d.retx_timeout_ms.clamp(RETX_MIN_MS, 500);
+                if d.credits_balance_to(peer_id) >= cost && d.unacked_len() <= 4 {
+                    match d.send_http_chunk(peer_id, kind, req_id, i as u16, total, chunk) {
+                        Ok(()) => {
+                            break;
+                        }
+                        Err(DaemonErr::Mesh(MeshErr::NoCredit)) => {
+                            if std::time::Instant::now() > deadline {
+                                return Err(DaemonErr::Mesh(MeshErr::NoCredit));
+                            }
+                            drop(d);
+                            std::thread::sleep(std::time::Duration::from_millis(4));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    if std::time::Instant::now() > deadline {
+                        return Err(DaemonErr::Mesh(MeshErr::NoCredit));
+                    }
+                    drop(d);
+                    std::thread::sleep(std::time::Duration::from_millis(4));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Шина сцены: отправить дельту SceneGraph пиру (авторский `seq` — для
     /// упорядочивания и отбрасывания повторов на стороне сцены).
     pub fn send_scene(&mut self, peer_id: NodeId, seq: u64, delta: &[u8]) -> Result<(), DaemonErr> {
@@ -702,6 +826,9 @@ impl Daemon {
             if now.saturating_sub(u.sent_at) >= self.retx_timeout_ms {
                 if u.tries >= self.max_retx {
                     self.loss_dropped += 1;
+                    // кредит дропнутого пакета возвращается отправителю: без этого
+                    // окно течёт при потерях и канал умирает до рестарта демона
+                    self.credits.refund(self.node.id, u.peer_id, u.cost);
                     continue; // исчерпан — дроп
                 }
                 u.tries += 1;
@@ -1103,19 +1230,82 @@ pub fn spawn_server(daemon: Arc<Mutex<Daemon>>, root: std::path::PathBuf) {
     std::thread::spawn(move || loop {
         let job = daemon.lock().unwrap().take_http_req();
         if let Some((peer, id, req)) = job {
-            let path = parse_request_path(&req).unwrap_or_default();
-            let (status, body) = match serve_file(&root, &path) {
-                Some(b) => ("200 OK", b),
-                None => ("404 Not Found", b"not found".to_vec()),
+            let (method, path) =
+                parse_request_method_path(&req).unwrap_or(("".into(), String::new()));
+            let (status, body, ctype) = match method.as_str() {
+                "GET" | "HEAD" => match serve_file(&root, &path) {
+                    Some(b) => ("200 OK", b, content_type_for(&path)),
+                    None => ("404 Not Found", b"not found".to_vec(), "text/plain; charset=utf-8"),
+                },
+                _ => (
+                    "405 Method Not Allowed",
+                    b"method not allowed".to_vec(),
+                    "text/plain; charset=utf-8",
+                ),
             };
-            let resp = http_response(status, &body);
-            if let Err(e) = daemon.lock().unwrap().send_http(peer, HTTP_RESP, id, &resp) {
+            let resp = http_response_typed(status, &body, ctype);
+            // ответ может быть больше окна: чанки уходят по мере ACK-ов
+            if let Err(e) = Daemon::send_http_stream(&daemon, peer, HTTP_RESP, id, &resp, std::time::Duration::from_secs(120)) {
                 eprintln!("serve: {e}");
             }
         } else {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
     });
+}
+
+/// Чтение HTTP-запроса целиком: заголовки + тело по Content-Length.
+/// None — соединение закрыто до начала запроса (чистое закрытие keep-alive).
+/// Тело > 8 МиБ обрезается на границе (защита памяти моста).
+pub fn read_http_request(conn: &mut std::net::TcpStream) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let mut hdr_end: Option<usize> = None;
+    while hdr_end.is_none() {
+        match conn.read(&mut chunk) {
+            Ok(0) => return if buf.is_empty() { None } else { Some(buf) },
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                hdr_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+                if hdr_end.is_none() && buf.len() > 65536 {
+                    return Some(buf); // заголовки не прекратились — отдаём как есть
+                }
+            }
+            Err(_) => return if buf.is_empty() { None } else { Some(buf) },
+        }
+    }
+    let head = std::str::from_utf8(&buf[..hdr_end.unwrap()]).ok().unwrap_or("");
+    let cl: usize = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim().eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse().ok())?
+        })
+        .unwrap_or(0);
+    let target = hdr_end.unwrap() + cl.min(8 << 20);
+    while buf.len() < target {
+        match conn.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    Some(buf)
+}
+
+/// В запросе есть `Connection: close`? — после ответа мост закрывает соединение.
+pub fn wants_close(req: &[u8]) -> bool {
+    let head_end = req.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4).unwrap_or(req.len());
+    std::str::from_utf8(&req[..head_end])
+        .ok()
+        .unwrap_or("")
+        .lines()
+        .any(|l| {
+            let (k, v) = l.split_once(':').unwrap_or(("", ""));
+            k.trim().eq_ignore_ascii_case("connection") && v.trim().eq_ignore_ascii_case("close")
+        })
 }
 
 /// Мост HTTP: локальный TCP (только localhost!) → туннель → сервер.
@@ -1132,42 +1322,40 @@ pub fn spawn_bridge(daemon: Arc<Mutex<Daemon>>, addr: &str, peer: NodeId) -> std
             let d = daemon.clone();
             let idc = next_id.clone();
             std::thread::spawn(move || {
-                let id = idc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                // читаем запрос до конца заголовков (GET MVP)
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
+                // keep-alive: браузер шлёт много запросов на соединение; тело
+                // запроса (POST-формы) дочитывается по Content-Length
+                let mut conn = conn;
+                let _ = conn.set_read_timeout(Some(std::time::Duration::from_secs(75)));
                 loop {
-                    use std::io::Read;
-                    match conn.read(&mut chunk) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            buf.extend_from_slice(&chunk[..n]);
-                            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 65536 {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                if let Err(e) = d.lock().unwrap().send_http(peer, HTTP_REQ, id, &buf) {
-                    eprintln!("bridge: {e}");
-                    return;
-                }
-                // ждём ответ для этого req_id (MVP: последовательные запросы браузера)
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                loop {
-                    if std::time::Instant::now() > deadline {
+                    let Some(buf) = read_http_request(&mut conn) else { return };
+                    let id = idc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let close = wants_close(&buf);
+                    if let Err(e) = Daemon::send_http_stream(&d, peer, HTTP_REQ, id, &buf, std::time::Duration::from_secs(60)) {
+                        eprintln!("bridge: {e}");
                         return;
                     }
-                    let mut d = d.lock().unwrap();
-                    if let Some(resp) = d.take_http_resp_for(peer, id) {
+                    // ждём ответ для этого req_id — ровно от этого пира
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    let resp = loop {
+                        if std::time::Instant::now() > deadline {
+                            eprintln!("bridge: таймаут ответа req {id}");
+                            return;
+                        }
+                        let mut d = d.lock().unwrap();
+                        if let Some(resp) = d.take_http_resp_for(peer, id) {
+                            break resp;
+                        }
+                        drop(d);
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    };
+                    {
                         use std::io::Write;
                         let _ = conn.write_all(&resp);
                         let _ = conn.flush();
+                    }
+                    if close {
                         return;
                     }
-                    drop(d);
-                    std::thread::sleep(std::time::Duration::from_millis(2));
                 }
             });
         }
@@ -1377,8 +1565,9 @@ mod tests {
             }
         }
         assert_eq!(tun_b.delivered.iter().filter(|p| **p == ip_pkt(8)).count(), 1);
-        // кредит за неподтверждённый пакет не возвращён
-        assert_eq!(da.credits_balance_to(db.node.id), 100_000 - cost);
+        // дроп после исчерпания ретрансмиссий вернул кредиты — окно не течёт
+        // (раньше они горели навсегда и канал умирал при потерях)
+        assert_eq!(da.credits_balance_to(db.node.id), 100_000);
     }
 
     /// HTTP-мост: запрос клиента → сервер по туннелю → ответ обратно,
@@ -2293,5 +2482,165 @@ mod tests {
 
         assert_eq!((sb.x[1], sb.y[1]), (640, 260), "приёмник видит финальную позицию");
         assert_eq!(sa.state_hash(), sb.state_hash(), "реплики сошлись");
+    }
+
+    /// Ежедневный сценарий: ответ больше стартового окна (4 МиБ > гранта 1 МиБ).
+    /// Потоковые чанки уходят по мере ACK-ов; сборка полная — до flow control
+    /// send_http обрывался на ~17-м чанке.
+    #[test]
+    fn big_response_streams_over_credit_window() {
+        let da = Daemon::new(MeshNode::from_identity(ia()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        let db = Daemon::new(MeshNode::from_identity(ib()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        let addr_a = da.carrier.local_addr().unwrap();
+        let addr_b = db.carrier.local_addr().unwrap();
+        let (da, db) = handshake_pair(da, db);
+        let id_a = da.node.id;
+        let id_b = db.node.id;
+        let mut da = da;
+        let mut db = db;
+        da.establish_out(id_b, addr_b, db.issue_tunnel_cap().unwrap(), 1_000_000);
+        db.establish_out(id_a, addr_a, da.issue_tunnel_cap().unwrap(), 1_000_000);
+        da.peer_session(id_b, addr_b);
+        db.peer_session(id_a, addr_a);
+
+        let mut cat_a = RealCatalog::new();
+        cat_a.register(ib().ed_pub_bytes(), ib().x_pub.to_bytes(), "b");
+        let mut cat_b = RealCatalog::new();
+        cat_b.register(ia().ed_pub_bytes(), ia().x_pub.to_bytes(), "a");
+
+        let da2 = std::sync::Arc::new(std::sync::Mutex::new(da));
+        let db2 = std::sync::Arc::new(std::sync::Mutex::new(db));
+
+        // pump-потоки: часы, приём, тик (ACK-батчи) — как главный цикл tund
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut handles = Vec::new();
+        for (d, my, cat) in [
+            (da2.clone(), ia(), cat_a),
+            (db2.clone(), ib(), cat_b),
+        ] {
+            let stop = stop.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut tun = FakeTun::new();
+                let mut cat = cat;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let mut dd = d.lock().unwrap();
+                    dd.clock_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as u64;
+                    let _ = dd.tick();
+                    while let Some((pkt, from)) = dd.carrier.try_recv() {
+                        let _ = dd.handle_datagram(&pkt, from, &mut tun, &mut cat, &my, false);
+                    }
+                    drop(dd);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }));
+        }
+
+        let big = vec![0xABu8; 4 << 20];
+        Daemon::send_http_stream(&db2, id_a, HTTP_RESP, 7, &big, Duration::from_secs(30)).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut got = None;
+        while Instant::now() < deadline && got.is_none() {
+            if let Some(r) = da2.lock().unwrap().take_http_resp_for(id_b, 7) {
+                got = Some(r);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(got.expect("ответ собран целиком"), big);
+        // окно после передачи: кредиты вернулись ACK-ами, не сгорели
+        assert!(
+            da2.lock().unwrap().credits_balance_to(id_b) > 0,
+            "кредитное окно живо после 4 МиБ"
+        );
+    }
+
+    /// Дроп после исчерпания ретрансмиссий возвращает кредиты: окно не течёт.
+    #[test]
+    fn dropped_packets_refund_credits() {
+        use nosi_carrier::LossyCarrier;
+        let mut da = Daemon::new(
+            MeshNode::from_identity(ia()),
+            Box::new(LossyCarrier::new(UdpCarrier::bind("127.0.0.1:0").unwrap(), 100, 7)),
+        );
+        let db = Daemon::new(MeshNode::from_identity(ib()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        let addr_b = db.carrier.local_addr().unwrap();
+        let (mut da, mut db) = handshake_pair(da, db);
+        da.establish_out(db.node.id, addr_b, db.issue_tunnel_cap().unwrap(), 100_000);
+        da.peer_session(db.node.id, addr_b);
+        da.max_retx = 1;
+        da.retx_timeout_ms = 10;
+
+        let cost = da.http_chunk_cost_hi(32);
+        // три попытки с исчерпанием: всё дропается, но кредиты возвращаются
+        for _ in 0..5 {
+            let _ = da.send_http_chunk(db.node.id, HTTP_REQ, 1, 0, 1, &[0u8; 32]);
+            da.clock_ms += 50;
+            let _ = da.tick();
+        }
+        da.clock_ms += 200;
+        let _ = da.tick();
+        assert!(da.loss_dropped > 0, "пакеты действительно дропнулись");
+        assert!(
+            da.credits_balance_to(db.node.id) >= 100_000 - cost,
+            "окно вернулось после дропов: {} (старт 100000)",
+            da.credits_balance_to(db.node.id)
+        );
+    }
+
+    /// Роуминг: приёмное hello с нового адреса перезаписывает сессию пира.
+    #[test]
+    fn hello_refreshes_session_addr_roaming() {
+        let da = Daemon::new(MeshNode::from_identity(ia()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        let db = Daemon::new(MeshNode::from_identity(ib()), Box::new(UdpCarrier::bind("127.0.0.1:0").unwrap()));
+        let (mut da, mut db) = handshake_pair(da, db);
+        let mut cat_b = RealCatalog::new();
+        cat_b.register(ia().ed_pub_bytes(), ia().x_pub.to_bytes(), "a");
+        let mut tun_dummy = FakeTun::new();
+
+        // A переехал в другую сеть и прислал свежий подписанный hello
+        let new_addr = PeerAddr::Udp("10.9.8.7:5555".parse().unwrap());
+        let hello = nosi_l2_mesh::handshake2::hello2(&ia());
+        let res = db
+            .handle_datagram(&hello, new_addr, &mut tun_dummy, &mut cat_b, &ib(), false)
+            .unwrap();
+        assert!(matches!(res, Handle::Hello { .. }));
+        let sessions = db.session_addrs();
+        assert!(sessions.iter().any(|(id, a)| {
+            *id == da.node.id && matches!(a, PeerAddr::Udp(x) if *x == "10.9.8.7:5555".parse().unwrap())
+        }), "адрес сессии обновился на новый: {sessions:?}");
+    }
+
+    #[test]
+    fn http_daily_helpers() {
+        assert_eq!(content_type_for("/style.css"), "text/css");
+        assert_eq!(content_type_for("/img.PNG"), "image/png");
+        assert_eq!(content_type_for("/app.wasm"), "application/wasm");
+        assert_eq!(content_type_for("/bin.dat"), "application/octet-stream");
+        let (m, p) = parse_request_method_path(b"POST /form HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        assert_eq!((m.as_str(), p.as_str()), ("POST", "/form"));
+        assert!(wants_close(b"GET / HTTP/1.1\r\nConnection: close\r\n\r\n"));
+        assert!(!wants_close(b"GET / HTTP/1.1\r\n\r\n"));
+
+        // тело по Content-Length дочитывается целиком (POST-формы не режутся)
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let cli = std::net::TcpStream::connect(addr).unwrap();
+        let (srv, _) = l.accept().unwrap();
+        use std::io::Write;
+        let mut cli = cli;
+        cli.write_all(b"POST /x HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello").unwrap();
+        let mut srv = srv;
+        let req = read_http_request(&mut srv).unwrap();
+        assert!(req.ends_with(b"hello"), "тело дочитано: {:?}", req.last());
+        // чистое закрытие без запроса → None (keep-alive завершается без ошибки)
+        drop(cli);
+        assert!(read_http_request(&mut srv).is_none());
     }
 }
