@@ -510,8 +510,14 @@ pub struct Identity {
 
 impl Identity {
     pub fn generate() -> Self {
-        let ed = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
-        let x = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
+        // Два независимых сида — как раньше (OsRng через rand_core до dalek 3,
+        // теперь напрямую getrandom; трейты RNG не нужны).
+        let mut ed_seed = [0u8; 32];
+        let mut x_seed = [0u8; 32];
+        getrandom::fill(&mut ed_seed).expect("CSPRNG недоступен");
+        getrandom::fill(&mut x_seed).expect("CSPRNG недоступен");
+        let ed = ed25519_dalek::SigningKey::from_bytes(&ed_seed);
+        let x = x25519_dalek::StaticSecret::from(x_seed);
         let x_pub = x25519_dalek::PublicKey::from(&x);
         Self { ed, x, x_pub }
     }
