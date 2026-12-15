@@ -34,7 +34,7 @@ jobs:
           mkdir -p dist/img && cp docs/*.png dist/img/
           test -f dist/index.html
           test -f dist/fonts/PTM55FT.ttf
-      - uses: actions/configure-pages@v5
+      - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist
