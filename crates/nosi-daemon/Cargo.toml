@@ -11,7 +11,7 @@ nosi-carrier = { path = "../nosi-carrier" }
 nosi-eth = { path = "../nosi-eth" }
 nosi-tun = { path = "../nosi-tun" }
 serde = { version = "1", features = ["derive"] }
-toml = "0.8"
+toml = "1.2"
 rand = "0.8"
 
 [dev-dependencies]
